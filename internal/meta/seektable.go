@@ -27,6 +27,10 @@ type StreamMeta struct {
 	SeekPoints []SeekPoint
 	Vendor     string   // VORBIS_COMMENT vendor string ("" when absent)
 	Comments   []string // VORBIS_COMMENT "NAME=value" fields (nil when absent)
+	// Pictures holds the PICTURE blocks (cover art and other images) in stream
+	// order (nil when absent). Each Picture.Data aliases the block body read from
+	// the stream, which ReadMetadata owns.
+	Pictures []flac.Picture
 }
 
 // SeekPointBytes is the on-disk size of one SEEKTABLE point.

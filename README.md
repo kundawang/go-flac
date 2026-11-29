@@ -62,6 +62,13 @@ path (encoder and decoder), and the int32 output for <= 24 bps is byte-identical
 to before the wide-depth work. The encoder is allocation-light: a per-encoder
 reusable scratch buffer keeps steady-state per-block heap allocations near zero.
 
+Metadata round-trips too: `Config.Tags`/`Config.Vendor` write a VORBIS_COMMENT
+block and `Config.Pictures` writes PICTURE blocks (cover art as image bytes, or
+a linked image URL with the `-->` MIME type), any number of them, in order.
+The decoder surfaces them through `Decoder.Tags`, `Decoder.Vendor` and
+`Decoder.Pictures`. A default Config writes no extra blocks, so tag-free and
+picture-free output stays byte-identical to a stream with no metadata.
+
 `SeekToSample` is sample-accurate and requires an io.Seeker; it returns
 `ErrSeekUnsupported` when the source is not seekable and `ErrInvalidSeek` on a
 negative sample index. Mid-stream resync from a non-fLaC start position remains

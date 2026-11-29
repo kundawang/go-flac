@@ -17,8 +17,9 @@ const (
 	TypePadding = 1
 	// TypeSeekTable is the SEEKTABLE metadata block type.
 	TypeSeekTable = 3
-	// TypeVorbisComment (4) is parsed for its vendor string and tags; 2 APPLICATION,
-	// 5 CUESHEET, 6 PICTURE are recognized and skipped by length; 127 is invalid.
+	// TypeVorbisComment (4) is parsed for its vendor string and tags; TypePicture
+	// (6) is parsed for its image fields; 2 APPLICATION and 5 CUESHEET are
+	// recognized and skipped by length; 127 is invalid.
 	typeInvalid = 127
 )
 
@@ -94,6 +95,22 @@ func readMetadata(br *bitio.Reader) (StreamMeta, error) {
 			// The spec allows at most one VORBIS_COMMENT block; if a malformed stream
 			// carries several, the last one read wins, matching the SEEKTABLE handling.
 			sm.Vendor, sm.Comments = vendor, comments
+		case TypePicture:
+			body, err := readBytes(br, int(length))
+			if err != nil {
+				return StreamMeta{}, err // a short read is stream truncation, not a bad picture block
+			}
+			pic, err := parsePicture(body)
+			if err != nil {
+				// Unlike a malformed VORBIS_COMMENT (skipped, because that block was
+				// historically skipped wholesale), a malformed PICTURE is fatal: its
+				// length fields delimit binary image data, so a block that lies about
+				// them is corruption the caller should hear about, and the parse only
+				// fails on bytes a conforming encoder never writes.
+				return StreamMeta{}, err
+			}
+			// A stream may carry any number of PICTURE blocks; keep them all, in order.
+			sm.Pictures = append(sm.Pictures, pic)
 		default:
 			if err := skipBytes(br, int(length)); err != nil {
 				return StreamMeta{}, err

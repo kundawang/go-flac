@@ -2,6 +2,7 @@ package pcm
 
 import (
 	"crypto/md5"
+	"errors"
 	"fmt"
 	"hash"
 	"io"
@@ -226,6 +227,51 @@ func buildVorbisComment(op string, cfg Config) ([]byte, error) {
 	return meta.EncodeVorbisComment(vendor, comments), nil
 }
 
+// validatePictureMIME rejects an empty MIME string or one carrying a character
+// outside printable ASCII 0x20..0x7E, the set the FLAC spec allows for the
+// PICTURE block's MIME field. The link marker "-->" is plain printable ASCII
+// and passes like any other value.
+func validatePictureMIME(mime string) error {
+	if mime == "" {
+		return errors.New("empty MIME type")
+	}
+	for _, c := range mime {
+		if c < 0x20 || c > 0x7E {
+			return fmt.Errorf("invalid MIME type %q: must be printable ASCII 0x20-0x7E", mime)
+		}
+	}
+	return nil
+}
+
+// buildPictures validates cfg's pictures and returns one encoded PICTURE block
+// body per entry, in order, or nil when cfg carries no pictures. op names the
+// caller for error messages. It rejects a bad MIME string, a description that
+// is not valid UTF-8 (the spec stores it as UTF-8), and a body that would
+// overflow the 24-bit metadata block length, checking the size in int64 before
+// building so an over-large image fails without first allocating the block.
+func buildPictures(op string, cfg Config) ([][]byte, error) {
+	if len(cfg.Pictures) == 0 {
+		return nil, nil
+	}
+	bodies := make([][]byte, len(cfg.Pictures))
+	for i, p := range cfg.Pictures {
+		if err := validatePictureMIME(p.MIME); err != nil {
+			return nil, fmt.Errorf("go-flac/pcm: %s: picture %d: %w", op, i, err)
+		}
+		if !utf8.ValidString(p.Description) {
+			return nil, fmt.Errorf("go-flac/pcm: %s: picture %d: description is not valid UTF-8", op, i)
+		}
+		// Layout matches meta.EncodePicture: fixed fields plus the three
+		// variable-length byte strings (MIME, description, image data).
+		size := int64(8*4) + int64(len(p.MIME)) + int64(len(p.Description)) + int64(len(p.Data))
+		if size > meta.MaxMetadataBodyLen {
+			return nil, fmt.Errorf("go-flac/pcm: %s: picture %d: PICTURE block is %d bytes, exceeds the %d-byte metadata block limit", op, i, size, meta.MaxMetadataBodyLen)
+		}
+		bodies[i] = meta.EncodePicture(p)
+	}
+	return bodies, nil
+}
+
 // init (re)initializes e to write a fresh FLAC stream to w using cfg. It backs
 // NewEncoder (on a zero-valued Encoder), Reset (on a previously used one), and the
 // one-shot EncodeInterleaved path; op names the calling API for error messages.
@@ -325,25 +371,41 @@ func (e *Encoder) init(op string, w io.Writer, cfg Config, knownMD5 *[16]byte) e
 	return e.writeInitialMetadata(op)
 }
 
+// metaBlock is one encoded metadata block ready to be written after STREAMINFO:
+// its block type and its already-encoded body.
+type metaBlock struct {
+	btype int
+	body  []byte
+}
+
 // writeInitialMetadata writes the stream marker and the up-front metadata region to
-// e.w: STREAMINFO, an optional VORBIS_COMMENT block, and (when a seek table is
-// requested) the SEEKTABLE placeholder plus PADDING. It is split out of init to keep
-// that method's control flow legible; it reads the config already stored in e.cfg.
+// e.w: STREAMINFO, an optional VORBIS_COMMENT block, any PICTURE blocks, and (when a
+// seek table is requested) the SEEKTABLE placeholder plus PADDING. It is split out of
+// init to keep that method's control flow legible; it reads the config already stored
+// in e.cfg.
 func (e *Encoder) writeInitialMetadata(op string) error {
 	w, cfg := e.w, e.cfg
 
-	// Build the VORBIS_COMMENT block (if requested) before writing anything, so a bad
-	// tag name or an oversized block fails before any bytes reach the sink. It is
-	// written after STREAMINFO and, when a SEEKTABLE is present, before it: the
-	// SEEKTABLE shrink in Close depends on SEEKTABLE being immediately followed by the
-	// last=1 PADDING block, so nothing may come between them.
-	var vcBody []byte
+	// Build the VORBIS_COMMENT and PICTURE blocks (if requested) before writing
+	// anything, so a bad tag name, a bad MIME string or an oversized block fails
+	// before any bytes reach the sink. They are written after STREAMINFO, in
+	// VORBIS_COMMENT-then-PICTURE order, and, when a SEEKTABLE is present, before
+	// it: the SEEKTABLE shrink in Close depends on SEEKTABLE being immediately
+	// followed by the last=1 PADDING block, so nothing may come between them.
+	var blocks []metaBlock
 	if wantVorbisComment(cfg) {
 		b, err := buildVorbisComment(op, cfg)
 		if err != nil {
 			return err
 		}
-		vcBody = b
+		blocks = append(blocks, metaBlock{btype: meta.TypeVorbisComment, body: b})
+	}
+	picBodies, err := buildPictures(op, cfg)
+	if err != nil {
+		return err
+	}
+	for _, b := range picBodies {
+		blocks = append(blocks, metaBlock{btype: meta.TypePicture, body: b})
 	}
 
 	if cfg.SeekTableInterval > 0 {
@@ -372,23 +434,23 @@ func (e *Encoder) writeInitialMetadata(op string) error {
 		if err := meta.WriteStreamHeaderEx(w, siBody, false); err != nil { // last=0
 			return fmt.Errorf("go-flac/pcm: %s: write STREAMINFO: %w", op, err)
 		}
-		vcLen := 0
-		if vcBody != nil {
-			if _, err := w.Write(meta.EncodeBlockHeader(false, meta.TypeVorbisComment, len(vcBody))); err != nil { // last=0
-				return fmt.Errorf("go-flac/pcm: %s: write VORBIS_COMMENT header: %w", op, err)
+		extraLen := 0
+		for _, b := range blocks {
+			if _, err := w.Write(meta.EncodeBlockHeader(false, b.btype, len(b.body))); err != nil { // last=0
+				return fmt.Errorf("go-flac/pcm: %s: write metadata block header: %w", op, err)
 			}
-			if _, err := w.Write(vcBody); err != nil {
-				return fmt.Errorf("go-flac/pcm: %s: write VORBIS_COMMENT body: %w", op, err)
+			if _, err := w.Write(b.body); err != nil {
+				return fmt.Errorf("go-flac/pcm: %s: write metadata block body: %w", op, err)
 			}
-			vcLen = 4 + len(vcBody)
+			extraLen += 4 + len(b.body)
 		}
 		stBody := meta.SeekTablePlaceholder(e.seekMaxPoints)
 		if _, err := w.Write(meta.EncodeBlockHeader(false, meta.TypeSeekTable, len(stBody))); err != nil {
 			return fmt.Errorf("go-flac/pcm: %s: write SEEKTABLE header: %w", op, err)
 		}
 		// SEEKTABLE body offset = "fLaC" + STREAMINFO header (StreamInfoBodyOffset) +
-		// STREAMINFO body + the VORBIS_COMMENT block (0 when absent) + SEEKTABLE header (4).
-		e.seekBodyOff = int64(meta.StreamInfoBodyOffset + meta.StreamInfoBodyLen + vcLen + 4)
+		// STREAMINFO body + the blocks written above (0 when absent) + SEEKTABLE header (4).
+		e.seekBodyOff = int64(meta.StreamInfoBodyOffset + meta.StreamInfoBodyLen + extraLen + 4)
 		if _, err := w.Write(stBody); err != nil {
 			return fmt.Errorf("go-flac/pcm: %s: write SEEKTABLE body: %w", op, err)
 		}
@@ -404,21 +466,26 @@ func (e *Encoder) writeInitialMetadata(op string) error {
 		// Close.
 		blk := upfrontBlockSize(e.ws != nil, cfg)
 		siBody := meta.EncodeStreamInfo(e.si, blk, blk, 0, 0) // frame sizes unknown
-		if vcBody != nil {
-			// STREAMINFO is no longer the last block; the VORBIS_COMMENT block carries the
-			// last-block flag. Close patches only the STREAMINFO body (at StreamInfoBodyOffset),
-			// so the block that follows is undisturbed.
-			if err := meta.WriteStreamHeaderEx(w, siBody, false); err != nil { // last=0
+		if len(blocks) == 0 {
+			if err := meta.WriteStreamHeader(w, siBody); err != nil { // last=1, only block
 				return fmt.Errorf("go-flac/pcm: %s: write STREAMINFO: %w", op, err)
 			}
-			if _, err := w.Write(meta.EncodeBlockHeader(true, meta.TypeVorbisComment, len(vcBody))); err != nil { // last=1
-				return fmt.Errorf("go-flac/pcm: %s: write VORBIS_COMMENT header: %w", op, err)
-			}
-			if _, err := w.Write(vcBody); err != nil {
-				return fmt.Errorf("go-flac/pcm: %s: write VORBIS_COMMENT body: %w", op, err)
-			}
-		} else if err := meta.WriteStreamHeader(w, siBody); err != nil { // last=1, only block
+			return nil
+		}
+		// STREAMINFO is no longer the last block; the final block written below carries
+		// the last-block flag. Close patches only the STREAMINFO body (at
+		// StreamInfoBodyOffset), so the blocks that follow are undisturbed.
+		if err := meta.WriteStreamHeaderEx(w, siBody, false); err != nil { // last=0
 			return fmt.Errorf("go-flac/pcm: %s: write STREAMINFO: %w", op, err)
+		}
+		for i, b := range blocks {
+			last := i == len(blocks)-1
+			if _, err := w.Write(meta.EncodeBlockHeader(last, b.btype, len(b.body))); err != nil {
+				return fmt.Errorf("go-flac/pcm: %s: write metadata block header: %w", op, err)
+			}
+			if _, err := w.Write(b.body); err != nil {
+				return fmt.Errorf("go-flac/pcm: %s: write metadata block body: %w", op, err)
+			}
 		}
 	}
 	return nil

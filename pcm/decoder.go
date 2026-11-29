@@ -1,6 +1,7 @@
 package pcm
 
 import (
+	"bytes"
 	"crypto/md5"
 	"errors"
 	"fmt"
@@ -36,6 +37,7 @@ type Decoder struct {
 	seekPoints   []meta.SeekPoint // parsed SEEKTABLE points (nil when absent); narrows seeks
 	vendor       string           // VORBIS_COMMENT vendor string ("" when absent)
 	comments     []string         // VORBIS_COMMENT "NAME=value" fields (nil when absent)
+	pictures     []flac.Picture   // PICTURE blocks in stream order (nil when absent)
 
 	frame      frame.Frame
 	probeFrame frame.Frame  // scratch frame decoded by seek probes
@@ -245,6 +247,9 @@ func (d *Decoder) init(op string, r io.Reader) error {
 	// stream carried a VORBIS_COMMENT block.
 	d.vendor = sm.Vendor
 	d.comments = sm.Comments
+	// Pictures are likewise recovered regardless of seekability; they are absent
+	// (nil) unless the stream carried PICTURE blocks.
+	d.pictures = sm.Pictures
 	return nil
 }
 
@@ -275,6 +280,7 @@ func (d *Decoder) clearStream() {
 	d.seekPoints = nil
 	d.vendor = ""
 	d.comments = nil
+	d.pictures = nil
 }
 
 // Info returns the stream's STREAMINFO-derived properties. It always describes the
@@ -315,6 +321,27 @@ func (d *Decoder) Tags() []flac.Tag {
 		tags[i] = flac.Tag{Name: name, Value: value}
 	}
 	return tags
+}
+
+// Pictures returns the stream's PICTURE metadata blocks (cover art and other
+// images) as flac.Picture values in stream order, preserving duplicate types.
+// It returns nil when the stream carried no PICTURE block. A Picture whose MIME
+// is "-->" holds a link: its Data is the image URL, not image bytes. Fields are
+// returned verbatim from the stream: the MIME and Description strings are not
+// validated, and Width, Height, Depth and Colors are not checked against the
+// image bytes in Data (any of them may be 0, the spec's "unknown" sentinel).
+// The returned slice and each Data are fresh copies, so mutating them does not
+// affect the decoder.
+func (d *Decoder) Pictures() []flac.Picture {
+	if len(d.pictures) == 0 {
+		return nil
+	}
+	out := make([]flac.Picture, len(d.pictures))
+	for i, p := range d.pictures {
+		out[i] = p
+		out[i].Data = bytes.Clone(p.Data)
+	}
+	return out
 }
 
 // streamReadBlock is the size of the decoder's read buffer; each refill asks the

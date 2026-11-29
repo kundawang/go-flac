@@ -62,4 +62,18 @@ type Config struct {
 	// VORBIS_COMMENT block is written only when Tags is non-empty or Vendor is set, so the
 	// default (no tags, no vendor) stays byte-identical to a stream with no tags at all.
 	Vendor string
+
+	// Pictures, when non-empty, makes the streaming Encoder and the one-shot
+	// EncodeInterleaved write one PICTURE metadata block per entry, in order, so the
+	// FLAC file embeds its own cover art or other images. Each Picture.MIME must be
+	// non-empty printable ASCII (0x20..0x7E; the special MIME "-->" marks a linked
+	// picture whose Data holds the image URL instead of image bytes) and each
+	// Picture.Description must be valid UTF-8, both validated when the blocks are
+	// built (NewEncoder, Reset, or EncodeInterleaved); a picture whose encoded block
+	// exceeds the 24-bit metadata length limit is rejected. Width, Height, Depth and
+	// Colors are written verbatim and may be left 0 ("unknown"). FrameEncoder writes
+	// no metadata region and ignores Pictures entirely. The decoder surfaces the
+	// blocks via Decoder.Pictures. The default (nil) writes no PICTURE blocks, so a
+	// default Config stays byte-identical to a stream with no pictures at all.
+	Pictures []flac.Picture
 }

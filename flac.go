@@ -70,3 +70,38 @@ type Tag struct {
 	Name  string
 	Value string
 }
+
+// Picture type codes for Picture.Type, from the FLAC specification (which
+// mirrors the ID3v2 APIC types). Values outside this list are reserved by the
+// spec; the decoder still surfaces them and the encoder writes them verbatim.
+const (
+	// PictureTypeOther marks a picture with no more specific role.
+	PictureTypeOther = 0
+	// PictureTypeFrontCover marks the front cover image; most players show the
+	// first PICTURE block of this type as the album cover.
+	PictureTypeFrontCover = 3
+	// PictureTypeBackCover marks the back cover image.
+	PictureTypeBackCover = 4
+)
+
+// Picture is one PICTURE metadata block: an attached image (typically cover
+// art) or, when MIME is "-->", a link to an image held elsewhere. A stream may
+// carry any number of PICTURE blocks; the decoder returns them in stream order.
+//
+// When encoding, MIME must be non-empty printable ASCII (0x20..0x7E) and
+// Description must be valid UTF-8, both validated when the block is built.
+// When decoding, both strings carry the stored bytes verbatim, so a stream
+// written by another tool may yield values that fail those constraints.
+// Width, Height, Depth and Colors describe the image; any of them may be 0,
+// the spec's "unknown" sentinel, and the decoder does not verify them against
+// the actual image bytes in Data.
+type Picture struct {
+	Type        uint32 // picture role; see the PictureType* constants
+	MIME        string // MIME type, e.g. "image/png" or "image/jpeg"; "-->" means Data holds a URL
+	Description string // UTF-8 description, may be empty
+	Width       uint32 // image width in pixels; 0 if unknown
+	Height      uint32 // image height in pixels; 0 if unknown
+	Depth       uint32 // color depth in bits per pixel; 0 if unknown
+	Colors      uint32 // palette size for indexed images; 0 for non-indexed
+	Data        []byte // the image bytes, or the link URL when MIME is "-->"
+}
