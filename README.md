@@ -200,6 +200,13 @@ enc, err := pcm.NewEncoder(w, pcm.Config{SampleRate: 44100, BitDepth: 16, Channe
 // Close to flush the final frame and finalize STREAMINFO. Pass an io.WriteSeeker
 // so STREAMINFO totals and MD5 can be written back after encoding.
 // pcm.MaxSampleRate (655350 Hz) is the highest sample rate the encoder accepts.
+
+// Embedded metadata: Config.Tags/Vendor write a VORBIS_COMMENT block, and
+// Config.CueSheet writes a CUESHEET table of contents (track offsets and
+// index points in absolute samples, CD or non-CD layouts). The decoder
+// surfaces them via dec.Tags(), dec.Vendor() and dec.CueSheet();
+// flac.CueSheet.Locate maps an absolute sample position to its track and
+// nearest index point.
 ```
 
 ## Command-line example

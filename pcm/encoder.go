@@ -226,6 +226,19 @@ func buildVorbisComment(op string, cfg Config) ([]byte, error) {
 	return meta.EncodeVorbisComment(vendor, comments), nil
 }
 
+// buildCueSheet validates cfg.CueSheet and returns the CUESHEET block body.
+// op names the caller for error messages. Structural violations (an unordered
+// offset, a missing lead-out) and over-wide or non-printable catalog/ISRC
+// fields are rejected with flac.ErrUnsupported, matching how an invalid
+// option value is reported.
+func buildCueSheet(op string, cfg Config) ([]byte, error) {
+	body, err := meta.EncodeCueSheet(cfg.CueSheet)
+	if err != nil {
+		return nil, fmt.Errorf("go-flac/pcm: %s: %w", op, err)
+	}
+	return body, nil
+}
+
 // init (re)initializes e to write a fresh FLAC stream to w using cfg. It backs
 // NewEncoder (on a zero-valued Encoder), Reset (on a previously used one), and the
 // one-shot EncodeInterleaved path; op names the calling API for error messages.
@@ -326,17 +339,18 @@ func (e *Encoder) init(op string, w io.Writer, cfg Config, knownMD5 *[16]byte) e
 }
 
 // writeInitialMetadata writes the stream marker and the up-front metadata region to
-// e.w: STREAMINFO, an optional VORBIS_COMMENT block, and (when a seek table is
-// requested) the SEEKTABLE placeholder plus PADDING. It is split out of init to keep
-// that method's control flow legible; it reads the config already stored in e.cfg.
+// e.w: STREAMINFO, an optional VORBIS_COMMENT block, an optional CUESHEET block, and
+// (when a seek table is requested) the SEEKTABLE placeholder plus PADDING. It is
+// split out of init to keep that method's control flow legible; it reads the config
+// already stored in e.cfg.
 func (e *Encoder) writeInitialMetadata(op string) error {
-	w, cfg := e.w, e.cfg
-
-	// Build the VORBIS_COMMENT block (if requested) before writing anything, so a bad
-	// tag name or an oversized block fails before any bytes reach the sink. It is
-	// written after STREAMINFO and, when a SEEKTABLE is present, before it: the
-	// SEEKTABLE shrink in Close depends on SEEKTABLE being immediately followed by the
-	// last=1 PADDING block, so nothing may come between them.
+	// Build the VORBIS_COMMENT and CUESHEET blocks (if requested) before writing
+	// anything, so a bad tag name, an invalid cue sheet, or an oversized block
+	// fails before any bytes reach the sink. They are written after STREAMINFO
+	// and, when a SEEKTABLE is present, before it: the SEEKTABLE shrink in Close
+	// depends on SEEKTABLE being immediately followed by the last=1 PADDING
+	// block, so nothing may come between them.
+	cfg := e.cfg
 	var vcBody []byte
 	if wantVorbisComment(cfg) {
 		b, err := buildVorbisComment(op, cfg)
@@ -345,81 +359,119 @@ func (e *Encoder) writeInitialMetadata(op string) error {
 		}
 		vcBody = b
 	}
+	var cueBody []byte
+	if cfg.CueSheet != nil {
+		b, err := buildCueSheet(op, cfg)
+		if err != nil {
+			return err
+		}
+		cueBody = b
+	}
 
 	if cfg.SeekTableInterval > 0 {
-		if e.ws == nil {
-			return fmt.Errorf("go-flac/pcm: %s: SeekTableInterval requires an io.WriteSeeker sink", op)
-		}
-		e.seekInterval = cfg.SeekTableInterval
-		e.seekMaxPoints = cfg.SeekTableMaxPoints
-		if e.seekMaxPoints <= 0 {
-			e.seekMaxPoints = defaultSeekMaxPoints
-		}
-		// A metadata block length is 24 bits, so the SEEKTABLE body (seekMaxPoints points
-		// of SeekPointBytes each) must fit; clamp to the limit rather than silently
-		// truncating the length into a corrupt header.
-		if maxPoints := (1<<24 - 1) / meta.SeekPointBytes; e.seekMaxPoints > maxPoints {
-			e.seekMaxPoints = maxPoints
-		}
-		// Reserve the points slice up front (reusing the backing array when it is
-		// already large enough) so a long encode does not repeatedly grow it; it never
-		// exceeds seekMaxPoints.
-		if cap(e.points) < e.seekMaxPoints {
-			e.points = make([]meta.SeekPoint, 0, e.seekMaxPoints)
-		}
-		e.nextBoundary = int64(e.seekInterval)
-		siBody := meta.EncodeStreamInfo(e.si, 0, 0, 0, 0)
-		if err := meta.WriteStreamHeaderEx(w, siBody, false); err != nil { // last=0
+		return e.writeInitialSeekTable(op, vcBody, cueBody)
+	}
+
+	// For a non-seekable sink the up-front header is final (Close cannot seek back
+	// to patch it), so finalize a spec-legal min/max block size now; see
+	// upfrontBlockSize for why the 0 sentinel breaks strict decoders. The min/max
+	// frame byte sizes stay 0 (not knowable without encoding first). A seekable
+	// sink keeps the 0 placeholder here and is patched with the measured value in
+	// Close.
+	w := e.w
+	blk := upfrontBlockSize(e.ws != nil, cfg)
+	siBody := meta.EncodeStreamInfo(e.si, blk, blk, 0, 0) // frame sizes unknown
+	if vcBody == nil && cueBody == nil {
+		if err := meta.WriteStreamHeader(w, siBody); err != nil { // last=1, only block
 			return fmt.Errorf("go-flac/pcm: %s: write STREAMINFO: %w", op, err)
 		}
-		vcLen := 0
-		if vcBody != nil {
-			if _, err := w.Write(meta.EncodeBlockHeader(false, meta.TypeVorbisComment, len(vcBody))); err != nil { // last=0
-				return fmt.Errorf("go-flac/pcm: %s: write VORBIS_COMMENT header: %w", op, err)
-			}
-			if _, err := w.Write(vcBody); err != nil {
-				return fmt.Errorf("go-flac/pcm: %s: write VORBIS_COMMENT body: %w", op, err)
-			}
-			vcLen = 4 + len(vcBody)
+		return nil
+	}
+	// STREAMINFO is no longer the last block; the final optional block carries
+	// the last-block flag. Close patches only the STREAMINFO body (at
+	// StreamInfoBodyOffset), so the blocks that follow are undisturbed.
+	if err := meta.WriteStreamHeaderEx(w, siBody, false); err != nil { // last=0
+		return fmt.Errorf("go-flac/pcm: %s: write STREAMINFO: %w", op, err)
+	}
+	if vcBody != nil {
+		if err := writeMetaBlock(w, cueBody == nil, meta.TypeVorbisComment, vcBody); err != nil {
+			return fmt.Errorf("go-flac/pcm: %s: write VORBIS_COMMENT: %w", op, err)
 		}
-		stBody := meta.SeekTablePlaceholder(e.seekMaxPoints)
-		if _, err := w.Write(meta.EncodeBlockHeader(false, meta.TypeSeekTable, len(stBody))); err != nil {
-			return fmt.Errorf("go-flac/pcm: %s: write SEEKTABLE header: %w", op, err)
+	}
+	if cueBody != nil {
+		if err := writeMetaBlock(w, true, meta.TypeCueSheet, cueBody); err != nil { // last=1
+			return fmt.Errorf("go-flac/pcm: %s: write CUESHEET: %w", op, err)
 		}
-		// SEEKTABLE body offset = "fLaC" + STREAMINFO header (StreamInfoBodyOffset) +
-		// STREAMINFO body + the VORBIS_COMMENT block (0 when absent) + SEEKTABLE header (4).
-		e.seekBodyOff = int64(meta.StreamInfoBodyOffset + meta.StreamInfoBodyLen + vcLen + 4)
-		if _, err := w.Write(stBody); err != nil {
-			return fmt.Errorf("go-flac/pcm: %s: write SEEKTABLE body: %w", op, err)
+	}
+	return nil
+}
+
+// writeMetaBlock writes one metadata block (4-byte header + body) to w.
+func writeMetaBlock(w io.Writer, last bool, btype int, body []byte) error {
+	if _, err := w.Write(meta.EncodeBlockHeader(last, btype, len(body))); err != nil {
+		return err
+	}
+	_, err := w.Write(body)
+	return err
+}
+
+// writeInitialSeekTable writes the metadata region for the SeekTableInterval
+// layout: STREAMINFO, the optional VORBIS_COMMENT and CUESHEET blocks, the
+// SEEKTABLE placeholder, and a terminating empty PADDING block. It also arms
+// the encoder's seek-point recording state.
+func (e *Encoder) writeInitialSeekTable(op string, vcBody, cueBody []byte) error {
+	w, cfg := e.w, e.cfg
+	if e.ws == nil {
+		return fmt.Errorf("go-flac/pcm: %s: SeekTableInterval requires an io.WriteSeeker sink", op)
+	}
+	e.seekInterval = cfg.SeekTableInterval
+	e.seekMaxPoints = cfg.SeekTableMaxPoints
+	if e.seekMaxPoints <= 0 {
+		e.seekMaxPoints = defaultSeekMaxPoints
+	}
+	// A metadata block length is 24 bits, so the SEEKTABLE body (seekMaxPoints points
+	// of SeekPointBytes each) must fit; clamp to the limit rather than silently
+	// truncating the length into a corrupt header.
+	if maxPoints := (1<<24 - 1) / meta.SeekPointBytes; e.seekMaxPoints > maxPoints {
+		e.seekMaxPoints = maxPoints
+	}
+	// Reserve the points slice up front (reusing the backing array when it is
+	// already large enough) so a long encode does not repeatedly grow it; it never
+	// exceeds seekMaxPoints.
+	if cap(e.points) < e.seekMaxPoints {
+		e.points = make([]meta.SeekPoint, 0, e.seekMaxPoints)
+	}
+	e.nextBoundary = int64(e.seekInterval)
+	siBody := meta.EncodeStreamInfo(e.si, 0, 0, 0, 0)
+	if err := meta.WriteStreamHeaderEx(w, siBody, false); err != nil { // last=0
+		return fmt.Errorf("go-flac/pcm: %s: write STREAMINFO: %w", op, err)
+	}
+	extraLen := 0 // bytes of the optional blocks between STREAMINFO and SEEKTABLE
+	if vcBody != nil {
+		if err := writeMetaBlock(w, false, meta.TypeVorbisComment, vcBody); err != nil { // last=0
+			return fmt.Errorf("go-flac/pcm: %s: write VORBIS_COMMENT: %w", op, err)
 		}
-		if _, err := w.Write(meta.EncodeBlockHeader(true, meta.TypePadding, 0)); err != nil { // last=1
-			return fmt.Errorf("go-flac/pcm: %s: write PADDING header: %w", op, err)
+		extraLen += 4 + len(vcBody)
+	}
+	if cueBody != nil {
+		if err := writeMetaBlock(w, false, meta.TypeCueSheet, cueBody); err != nil { // last=0
+			return fmt.Errorf("go-flac/pcm: %s: write CUESHEET: %w", op, err)
 		}
-	} else {
-		// For a non-seekable sink the up-front header is final (Close cannot seek back
-		// to patch it), so finalize a spec-legal min/max block size now; see
-		// upfrontBlockSize for why the 0 sentinel breaks strict decoders. The min/max
-		// frame byte sizes stay 0 (not knowable without encoding first). A seekable
-		// sink keeps the 0 placeholder here and is patched with the measured value in
-		// Close.
-		blk := upfrontBlockSize(e.ws != nil, cfg)
-		siBody := meta.EncodeStreamInfo(e.si, blk, blk, 0, 0) // frame sizes unknown
-		if vcBody != nil {
-			// STREAMINFO is no longer the last block; the VORBIS_COMMENT block carries the
-			// last-block flag. Close patches only the STREAMINFO body (at StreamInfoBodyOffset),
-			// so the block that follows is undisturbed.
-			if err := meta.WriteStreamHeaderEx(w, siBody, false); err != nil { // last=0
-				return fmt.Errorf("go-flac/pcm: %s: write STREAMINFO: %w", op, err)
-			}
-			if _, err := w.Write(meta.EncodeBlockHeader(true, meta.TypeVorbisComment, len(vcBody))); err != nil { // last=1
-				return fmt.Errorf("go-flac/pcm: %s: write VORBIS_COMMENT header: %w", op, err)
-			}
-			if _, err := w.Write(vcBody); err != nil {
-				return fmt.Errorf("go-flac/pcm: %s: write VORBIS_COMMENT body: %w", op, err)
-			}
-		} else if err := meta.WriteStreamHeader(w, siBody); err != nil { // last=1, only block
-			return fmt.Errorf("go-flac/pcm: %s: write STREAMINFO: %w", op, err)
-		}
+		extraLen += 4 + len(cueBody)
+	}
+	stBody := meta.SeekTablePlaceholder(e.seekMaxPoints)
+	if _, err := w.Write(meta.EncodeBlockHeader(false, meta.TypeSeekTable, len(stBody))); err != nil {
+		return fmt.Errorf("go-flac/pcm: %s: write SEEKTABLE header: %w", op, err)
+	}
+	// SEEKTABLE body offset = "fLaC" + STREAMINFO header (StreamInfoBodyOffset) +
+	// STREAMINFO body + the optional VORBIS_COMMENT and CUESHEET blocks +
+	// SEEKTABLE header (4).
+	e.seekBodyOff = int64(meta.StreamInfoBodyOffset + meta.StreamInfoBodyLen + extraLen + 4)
+	if _, err := w.Write(stBody); err != nil {
+		return fmt.Errorf("go-flac/pcm: %s: write SEEKTABLE body: %w", op, err)
+	}
+	if _, err := w.Write(meta.EncodeBlockHeader(true, meta.TypePadding, 0)); err != nil { // last=1
+		return fmt.Errorf("go-flac/pcm: %s: write PADDING header: %w", op, err)
 	}
 	return nil
 }

@@ -62,4 +62,21 @@ type Config struct {
 	// VORBIS_COMMENT block is written only when Tags is non-empty or Vendor is set, so the
 	// default (no tags, no vendor) stays byte-identical to a stream with no tags at all.
 	Vendor string
+
+	// CueSheet, when non-nil, makes the streaming Encoder and the one-shot
+	// EncodeInterleaved write a CUESHEET metadata block: a table of contents that
+	// maps absolute sample positions to tracks and index points, for a recording
+	// that spans several songs or segments. The sheet is validated when the block
+	// is built (NewEncoder, Reset, or EncodeInterleaved): it must carry at least
+	// one track, end with a lead-out track (number 170 for CD sheets, 255
+	// otherwise) that has no index points, keep track offsets strictly
+	// increasing, and give every other track a legal number and at least one
+	// index point; a violation returns an error wrapping flac.ErrUnsupported.
+	// The sheet is written as given; the encoder does not check the lead-out
+	// offset against the actual stream length. FrameEncoder writes no metadata
+	// region and ignores CueSheet entirely. The decoder surfaces the block via
+	// Decoder.CueSheet, and flac.CueSheet.Locate maps a sample position back to
+	// its track and nearest index point. The nil default writes no CUESHEET
+	// block, keeping the default output byte-identical to a stream without one.
+	CueSheet *flac.CueSheet
 }

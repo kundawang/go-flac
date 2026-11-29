@@ -17,8 +17,9 @@ const (
 	TypePadding = 1
 	// TypeSeekTable is the SEEKTABLE metadata block type.
 	TypeSeekTable = 3
-	// TypeVorbisComment (4) is parsed for its vendor string and tags; 2 APPLICATION,
-	// 5 CUESHEET, 6 PICTURE are recognized and skipped by length; 127 is invalid.
+	// TypeVorbisComment (4) is parsed for its vendor string and tags and
+	// TypeCueSheet (5) for its table of contents; 2 APPLICATION and 6 PICTURE
+	// are recognized and skipped by length; 127 is invalid.
 	typeInvalid = 127
 )
 
@@ -94,6 +95,22 @@ func readMetadata(br *bitio.Reader) (StreamMeta, error) {
 			// The spec allows at most one VORBIS_COMMENT block; if a malformed stream
 			// carries several, the last one read wins, matching the SEEKTABLE handling.
 			sm.Vendor, sm.Comments = vendor, comments
+		case TypeCueSheet:
+			body, err := readBytes(br, int(length))
+			if err != nil {
+				return StreamMeta{}, err // a short read is stream truncation
+			}
+			cs, err := parseCueSheet(body)
+			if err != nil {
+				// Unlike VORBIS_COMMENT, a malformed CUESHEET is fatal: a table of
+				// contents that contradicts itself (offsets out of order, a missing
+				// lead-out, a length that disagrees with its counts) would locate
+				// the wrong passage, which is worse than no cue sheet at all.
+				return StreamMeta{}, err
+			}
+			// At most one CUESHEET is expected; if a stream carries several, the
+			// last one read wins, matching the SEEKTABLE handling.
+			sm.CueSheet = &cs
 		default:
 			if err := skipBytes(br, int(length)); err != nil {
 				return StreamMeta{}, err

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"slices"
 	"strings"
 
 	flac "github.com/tphakala/go-flac"
@@ -36,6 +37,7 @@ type Decoder struct {
 	seekPoints   []meta.SeekPoint // parsed SEEKTABLE points (nil when absent); narrows seeks
 	vendor       string           // VORBIS_COMMENT vendor string ("" when absent)
 	comments     []string         // VORBIS_COMMENT "NAME=value" fields (nil when absent)
+	cueSheet     *flac.CueSheet   // CUESHEET table of contents (nil when absent)
 
 	frame      frame.Frame
 	probeFrame frame.Frame  // scratch frame decoded by seek probes
@@ -245,6 +247,9 @@ func (d *Decoder) init(op string, r io.Reader) error {
 	// stream carried a VORBIS_COMMENT block.
 	d.vendor = sm.Vendor
 	d.comments = sm.Comments
+	// The cue sheet is likewise recovered on every source and is nil unless the
+	// stream carried a CUESHEET block.
+	d.cueSheet = sm.CueSheet
 	return nil
 }
 
@@ -275,6 +280,7 @@ func (d *Decoder) clearStream() {
 	d.seekPoints = nil
 	d.vendor = ""
 	d.comments = nil
+	d.cueSheet = nil
 }
 
 // Info returns the stream's STREAMINFO-derived properties. It always describes the
@@ -315,6 +321,25 @@ func (d *Decoder) Tags() []flac.Tag {
 		tags[i] = flac.Tag{Name: name, Value: value}
 	}
 	return tags
+}
+
+// CueSheet returns the stream's CUESHEET table of contents, or nil when the
+// stream carried no CUESHEET block. The returned sheet is a deep copy owned
+// by the caller: the track and index slices can be read, sorted, or amended
+// without affecting the decoder. Use flac.CueSheet.Locate to map an absolute
+// sample position (for example the decoder's current position, or a target
+// passed to SeekToSample) to its track and nearest index point.
+func (d *Decoder) CueSheet() *flac.CueSheet {
+	if d.cueSheet == nil {
+		return nil
+	}
+	out := *d.cueSheet
+	out.Tracks = make([]flac.CueTrack, len(d.cueSheet.Tracks))
+	for i, tr := range d.cueSheet.Tracks {
+		out.Tracks[i] = tr
+		out.Tracks[i].Indices = slices.Clone(tr.Indices)
+	}
+	return &out
 }
 
 // streamReadBlock is the size of the decoder's read buffer; each refill asks the
