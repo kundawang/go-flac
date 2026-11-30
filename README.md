@@ -184,6 +184,13 @@ dec, err := pcm.NewDecoder(r)
 dec, err = pcm.NewDecoder(r, pcm.WithConvertTo(16))
 // WithConvertTo shifts samples to 8, 16, 24 or 32 bits; dec.OutputBitDepth()
 // reports the width Read yields, while dec.Info() still describes the stream.
+dec, err = pcm.NewDecoder(r, pcm.WithChannels(1, 0))
+// WithChannels selects and reorders channels by zero-based source index:
+// (1, 0) swaps stereo and (0) keeps only the left. Indices may repeat, so the
+// selection is lossless. dec.OutputChannels() reports the emitted channel count;
+// Info().Channels still describes the source. An empty sequence or an index out
+// of range fails with ErrInvalidChannels. Stereo mid/side and left/right-side
+// streams are restored to real L/R channels before the selection is applied.
 
 // Encoder: implemented.
 enc, err := pcm.NewEncoder(w, pcm.Config{SampleRate: 44100, BitDepth: 16, Channels: 2})

@@ -46,8 +46,16 @@ type Decoder struct {
 	convertTo  int    // WithConvertTo target bit depth, valid only when convertSet
 	convertSet bool   // WithConvertTo was given for this NewDecoder or Reset call
 	outBits    int    // bit depth of the samples Read yields (native when no conversion)
-	done       bool
-	err        error
+	// rawChannels holds the WithChannels argument (defensive copy) and channelsSet marks
+	// the option as given for this NewDecoder or Reset. channelMap, derived during option
+	// validation, is the validated output->source index mapping (nil for the default
+	// all-channel output); outChannels is the channel count Read and WriteTo yield.
+	rawChannels []int
+	channelsSet bool
+	channelMap  []int
+	outChannels int
+	done        bool
+	err         error
 }
 
 var (
@@ -91,10 +99,48 @@ func WithConvertTo(bitDepth int) DecoderOption {
 	return func(d *Decoder) { d.convertTo, d.convertSet = bitDepth, true }
 }
 
+// WithChannels selects and reorders the channels Read, WriteTo and the one-shot
+// DecodeInterleaved helpers emit. The argument is the output channel layout as a
+// sequence of zero-based source channel indices: for a stereo stream WithChannels(1,
+// 0) swaps the two channels and WithChannels(0) keeps only the left. The output is
+// still interleaved little-endian PCM, one sample per selected channel per
+// inter-channel sample; only the channel count and order change. Indices may repeat
+// (for example WithChannels(0, 0) duplicates the first channel), which makes the
+// operation lossless in both directions. The sequence is copied, so later mutation
+// of the caller's slice cannot affect the decoder.
+//
+// Validation happens once the stream header is known, since indices are relative to
+// Info().Channels: an empty sequence, a negative index, an index >= Info().Channels,
+// or more than 8 entries (the FLAC channel-count maximum) makes NewDecoder or Reset
+// fail with an error wrapping flac.ErrInvalidChannels. Without the option the
+// decoder emits every source channel in stream order, byte-identical to a decoder
+// built without it.
+//
+// Selection runs on the channels the frame actually carries, so a stereo stream
+// coded with left/side, right/side or mid/side assignment is decorrelated back to
+// real left and right channels first, as it always is; the mapping only picks from
+// the restored channels. Info() keeps describing the source stream; OutputChannels
+// reports the number of channels emitted (len(indices)). MD5 verification runs on
+// the native, all-channel samples and works unchanged, and seeking still positions
+// in inter-channel samples of the source. The option applies to the NewDecoder or
+// Reset call it is passed to and is not remembered across a later Reset, like
+// SkipMD5Verification and WithConvertTo. If given more than once, the last sequence
+// wins.
+func WithChannels(indices ...int) DecoderOption {
+	return func(d *Decoder) {
+		// Reuse the decoder's retained backing array (nil on first use) so a pooled
+		// decoder that takes the same option every stream allocates here only once.
+		d.rawChannels = append(d.rawChannels[:0], indices...)
+		d.channelsSet = true
+	}
+}
+
 // NewDecoder reads the stream marker and metadata from r, returning a Decoder with Info
-// populated. Options (for example SkipMD5Verification or WithConvertTo) configure the
-// decoder before any audio is decoded; an invalid option value, such as a WithConvertTo
-// depth other than 8, 16, 24 or 32, returns an error wrapping flac.ErrUnsupported.
+// populated. Options (for example SkipMD5Verification, WithConvertTo or WithChannels)
+// configure the decoder before any audio is decoded; an invalid option value, such as a
+// WithConvertTo depth other than 8, 16, 24 or 32 or a WithChannels index outside the
+// stream's channel range, returns an error wrapping flac.ErrUnsupported or
+// flac.ErrInvalidChannels.
 func NewDecoder(r io.Reader, opts ...DecoderOption) (*Decoder, error) {
 	d := &Decoder{}
 	if err := d.init("NewDecoder", r); err != nil {
@@ -128,9 +174,10 @@ func NewDecoder(r io.Reader, opts ...DecoderOption) (*Decoder, error) {
 // Options apply to this call only: a decoder built with SkipMD5Verification and later
 // Reset without it verifies again, so pass the option on every Reset that should keep
 // skipping (matching how Encoder.Reset re-derives its behavior from cfg each call). The
-// same holds for WithConvertTo. An invalid option value (a WithConvertTo depth other
-// than 8, 16, 24 or 32) makes Reset return an error wrapping flac.ErrUnsupported and
-// leaves the decoder in the same recoverable failed state as a bad header.
+// same holds for WithConvertTo and WithChannels. An invalid option value (a
+// WithConvertTo depth other than 8, 16, 24 or 32, or an invalid WithChannels sequence)
+// makes Reset return an error wrapping flac.ErrUnsupported or flac.ErrInvalidChannels
+// and leaves the decoder in the same recoverable failed state as a bad header.
 func (d *Decoder) Reset(r io.Reader, opts ...DecoderOption) error {
 	if err := d.init("Reset", r); err != nil {
 		return err
@@ -139,9 +186,10 @@ func (d *Decoder) Reset(r io.Reader, opts ...DecoderOption) error {
 }
 
 // applyOptions runs opts after a successful init, then derives the output format and
-// validates the WithConvertTo target. On an invalid target it clears the stream state
-// the same way a failed header parse does (including seekable, so SeekToSample cannot
-// revive the decoder) and poisons the decoder until the next Reset.
+// validates the WithConvertTo target and the WithChannels mapping. On an invalid value
+// it clears the stream state the same way a failed header parse does (including
+// seekable, so SeekToSample cannot revive the decoder) and poisons the decoder until
+// the next Reset.
 func (d *Decoder) applyOptions(op string, opts []DecoderOption) error {
 	for _, opt := range opts {
 		opt(d)
@@ -157,6 +205,46 @@ func (d *Decoder) applyOptions(op string, opts []DecoderOption) error {
 			return err
 		}
 		d.outBits = d.convertTo
+	}
+	if d.channelsSet {
+		if err := validateChannelMap(op, d.rawChannels, d.info.Channels); err != nil {
+			d.clearStream()
+			d.err = err
+			return err
+		}
+		// rawChannels is already the decoder's own defensive copy (WithChannels copies
+		// its argument into it), so the mapping aliases decoder-owned storage and needs
+		// no further allocation.
+		d.channelMap = d.rawChannels
+		d.outChannels = len(d.channelMap)
+	} else {
+		d.channelMap = nil
+		d.outChannels = d.info.Channels
+	}
+	return nil
+}
+
+// maxFLACChannels is the largest channel count a FLAC stream can carry (the
+// channel-assignment field is 4 bits and codes 1..8). It bounds a WithChannels
+// sequence, so the option can never reserve a mapping larger than any real stream.
+const maxFLACChannels = 8
+
+// validateChannelMap checks that indices is non-empty, no longer than
+// maxFLACChannels, and every entry names a channel of a stream with streamChannels
+// channels; otherwise it returns an error wrapping flac.ErrInvalidChannels naming the
+// offending value.
+func validateChannelMap(op string, indices []int, streamChannels int) error {
+	if len(indices) == 0 {
+		return fmt.Errorf("go-flac/pcm: %s: WithChannels: empty channel sequence (at least one index is required): %w", op, flac.ErrInvalidChannels)
+	}
+	if len(indices) > maxFLACChannels {
+		return fmt.Errorf("go-flac/pcm: %s: WithChannels: %d channel indices (max %d): %w", op, len(indices), maxFLACChannels, flac.ErrInvalidChannels)
+	}
+	for _, idx := range indices {
+		if idx < 0 || idx >= streamChannels {
+			return fmt.Errorf("go-flac/pcm: %s: WithChannels: channel index %d out of range for a %d-channel stream (want 0..%d): %w",
+				op, idx, streamChannels, streamChannels-1, flac.ErrInvalidChannels)
+		}
 	}
 	return nil
 }
@@ -259,6 +347,14 @@ func (d *Decoder) clearStream() {
 	d.skipMD5 = false
 	d.convertTo, d.convertSet = 0, false
 	d.outBits = 0
+	// Re-derive the channel selection each init as well. rawChannels keeps its backing
+	// capacity (like the frame and packed-PCM scratch) so a pooled decoder taking the
+	// same WithChannels option re-allocates nothing on a later Reset; only the mapping
+	// derived from it is dropped.
+	d.rawChannels = d.rawChannels[:0]
+	d.channelsSet = false
+	d.channelMap = nil
+	d.outChannels = 0
 	d.done = false
 	d.err = nil
 	d.rs = nil
@@ -282,6 +378,13 @@ func (d *Decoder) Info() flac.StreamInfo { return d.info }
 // Info().BitDepth. Each sample occupies (OutputBitDepth()+7)/8 little-endian bytes.
 // It is 0 on a decoder whose NewDecoder or Reset failed.
 func (d *Decoder) OutputBitDepth() int { return d.outBits }
+
+// OutputChannels returns the number of interleaved channels Read and WriteTo emit:
+// the length of the WithChannels sequence when that option was given, otherwise the
+// stream's own Info().Channels. Each inter-channel sample therefore occupies
+// OutputChannels() * ((OutputBitDepth()+7)/8) bytes. It is 0 on a decoder whose
+// NewDecoder or Reset failed.
+func (d *Decoder) OutputChannels() int { return d.outChannels }
 
 // Vendor returns the VORBIS_COMMENT vendor string. It is "" both when the stream
 // carried no VORBIS_COMMENT block and when the block declared an empty vendor string,
@@ -528,7 +631,9 @@ func (d *Decoder) land(landStart, target, fs int64) (int64, error) {
 	if target < fs {
 		target = fs // overshoot clamp: land at the frame start
 	}
-	drop := (target - fs) * int64(len(d.frame.Channels)) * int64((d.outBits+7)/8)
+	// pending holds output-width, selected-channel PCM, so one inter-channel sample
+	// is outChannels sample-widths, not the source frame's channel count.
+	drop := (target - fs) * int64(d.outChannels) * int64((d.outBits+7)/8)
 	d.pending = d.buf[drop:]
 	return target, nil
 }
@@ -586,6 +691,19 @@ func (d *Decoder) decodeNextFrame() error {
 		d.err = err
 		return err
 	}
+	// A conforming frame matches STREAMINFO (frame.Decode resolves the "from
+	// STREAMINFO" rate code to that value). Reject a malformed frame whose header
+	// disagrees on channel count or rate: packing and the channel mapping assume the
+	// STREAMINFO channel count/indices, so packing such a frame would mis-pack or
+	// index past the frame's channel slice. The bit depth is deliberately NOT checked:
+	// a frame declaring another depth is a supported case, packed at the STREAMINFO
+	// width as if it had the stream depth (see WithConvertTo's docs).
+	if len(d.frame.Channels) != d.info.Channels || d.frame.SampleRate != d.info.SampleRate {
+		err = fmt.Errorf("go-flac/pcm: frame (%d Hz, %d ch) disagrees with STREAMINFO (%d Hz, %d ch): %w",
+			d.frame.SampleRate, len(d.frame.Channels), d.info.SampleRate, d.info.Channels, flac.ErrUnsupported)
+		d.err = err
+		return err
+	}
 	d.decoded += uint64(d.frame.BlockSize)
 	// MD5 is meaningless once frames have been skipped, or when opted out.
 	d.packFrame(!d.seeked && !d.skipMD5)
@@ -593,20 +711,31 @@ func (d *Decoder) decodeNextFrame() error {
 	return nil
 }
 
-// packFrame packs d.frame into d.buf at the output width. When hashNative is set it first
-// feeds the native packed bytes to MD5, which STREAMINFO's signature is defined over.
+// packFrame packs d.frame into d.buf at the output width and channel mapping. When
+// hashNative is set it first feeds the native, all-channel packed bytes to MD5, which
+// STREAMINFO's signature is defined over; the selection/reorder pass always runs on
+// the restored channels afterwards, so hashing never sees a reordered subset.
 func (d *Decoder) packFrame(hashNative bool) {
 	shift := d.outBits - d.info.BitDepth // 0 with no conversion or target == native depth
+	mapping := d.channelMap              // nil => all source channels in stream order
 	if shift == 0 || hashNative {
 		d.buf = appendPacked(d.buf[:0], &d.frame, d.bytesPS)
 		if hashNative {
 			d.md5.Write(d.buf)
 		}
 	}
-	if shift != 0 { // rescale after hashing, then repack at the output width
+	switch {
+	case shift != 0: // rescale after hashing, then repack at the output width
 		shiftSamples(&d.frame, shift)
-		d.buf = appendPacked(d.buf[:0], &d.frame, (d.outBits+7)/8)
+		if mapping == nil {
+			d.buf = appendPacked(d.buf[:0], &d.frame, (d.outBits+7)/8)
+		} else {
+			d.buf = appendPackedChannels(d.buf[:0], &d.frame, mapping, (d.outBits+7)/8)
+		}
+	case mapping != nil: // native width, but a selected/reordered channel layout
+		d.buf = appendPackedChannels(d.buf[:0], &d.frame, mapping, d.bytesPS)
 	}
+	// shift == 0 && mapping == nil: d.buf already holds the native all-channel pack.
 }
 
 // finish verifies the stream MD5 (unless the caller passed SkipMD5Verification) and
@@ -751,6 +880,78 @@ func appendPacked(dst []byte, fr *frame.Frame, bytesPS int) []byte {
 	default:
 		for i := range fr.BlockSize {
 			for ch := range nch {
+				v := uint32(fr.Channels[ch][i])
+				for b := range bytesPS {
+					dst[idx] = byte(v >> (uint(b) * 8))
+					idx++
+				}
+			}
+		}
+	}
+	return dst
+}
+
+// appendPackedChannels appends the frame's interleaved little-endian PCM restricted
+// to mapping, one selected channel per slot (mapping[k] is the source index emitted
+// at output position k; duplicates and arbitrary orders are allowed). It is the
+// channel-selecting counterpart of appendPacked and shares its grow-once/indexed-write
+// discipline, so a warmed-up reused buffer still packs each frame without per-sample
+// allocation. mapping's indices were validated against the STREAMINFO channel count
+// at construction, and decodeNextFrame rejects a frame whose channel count disagrees
+// with STREAMINFO, so every indexed channel is in bounds.
+func appendPackedChannels(dst []byte, fr *frame.Frame, mapping []int, bytesPS int) []byte {
+	nch := len(mapping)
+	oldLen := len(dst)
+	newLen := oldLen + fr.BlockSize*nch*bytesPS
+	if cap(dst) < newLen {
+		grown := make([]byte, newLen)
+		copy(grown, dst)
+		dst = grown
+	} else {
+		dst = dst[:newLen]
+	}
+	idx := oldLen
+	switch bytesPS {
+	case 1:
+		for i := range fr.BlockSize {
+			for _, ch := range mapping {
+				dst[idx] = byte(fr.Channels[ch][i])
+				idx++
+			}
+		}
+	case 2:
+		for i := range fr.BlockSize {
+			for _, ch := range mapping {
+				v := uint16(fr.Channels[ch][i])
+				dst[idx] = byte(v)
+				dst[idx+1] = byte(v >> 8)
+				idx += 2
+			}
+		}
+	case 3:
+		for i := range fr.BlockSize {
+			for _, ch := range mapping {
+				v := uint32(fr.Channels[ch][i])
+				dst[idx] = byte(v)
+				dst[idx+1] = byte(v >> 8)
+				dst[idx+2] = byte(v >> 16)
+				idx += 3
+			}
+		}
+	case 4:
+		for i := range fr.BlockSize {
+			for _, ch := range mapping {
+				v := uint32(fr.Channels[ch][i])
+				dst[idx] = byte(v)
+				dst[idx+1] = byte(v >> 8)
+				dst[idx+2] = byte(v >> 16)
+				dst[idx+3] = byte(v >> 24)
+				idx += 4
+			}
+		}
+	default:
+		for i := range fr.BlockSize {
+			for _, ch := range mapping {
 				v := uint32(fr.Channels[ch][i])
 				for b := range bytesPS {
 					dst[idx] = byte(v >> (uint(b) * 8))

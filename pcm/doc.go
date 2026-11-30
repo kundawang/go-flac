@@ -19,6 +19,18 @@
 //	dec, err := pcm.NewDecoder(r, pcm.WithConvertTo(16))
 //	// dec.OutputBitDepth() == 16, whatever dec.Info().BitDepth is
 //
+// WithChannels selects and reorders channels by zero-based source index, and
+// OutputChannels reports how many interleaved channels Read yields:
+//
+//	dec, err = pcm.NewDecoder(r, pcm.WithChannels(1, 0)) // swap stereo
+//	// dec.OutputChannels() == 2, dec.Info().Channels still reports the source
+//
+// Repeated indices are allowed (the selection is lossless in both directions); an
+// empty sequence or an index outside [0, Info().Channels) fails construction with
+// flac.ErrInvalidChannels. A stereo stream coded left/side, right/side or mid/side
+// is decorrelated back to real left/right channels before the selection runs.
+// WithChannels composes with WithConvertTo and applies per NewDecoder/Reset call.
+//
 // # Encoding
 //
 // NewEncoder accepts an io.Writer (or io.WriteSeeker) and a Config. Provide an

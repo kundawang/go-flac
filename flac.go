@@ -27,6 +27,10 @@ var (
 	ErrTruncatedStream = errors.New("go-flac: truncated stream")
 	// ErrInvalidSeek means SeekToSample was called with a negative sample index.
 	ErrInvalidSeek = errors.New("go-flac: invalid seek (negative sample index)")
+	// ErrInvalidChannels means a pcm.WithChannels option carried an empty channel
+	// sequence, a negative or out-of-range channel index, or more indices than a
+	// FLAC stream can carry (8).
+	ErrInvalidChannels = errors.New("go-flac: invalid channel selection")
 )
 
 // StreamInfo describes a FLAC stream's global properties, mirroring the
