@@ -1,6 +1,7 @@
 package pcm
 
 import (
+	"bytes"
 	"crypto/md5"
 	"errors"
 	"fmt"
@@ -30,6 +31,7 @@ type Decoder struct {
 	seekable bool
 
 	audioStart   int64            // absolute byte offset of the first frame
+	audioCoord   int64            // bit-reader coordinate of the first frame
 	streamEnd    int64            // absolute file size
 	nominalBlock int              // STREAMINFO max block size; fixed-blocksize nominal
 	maxFrame     int              // STREAMINFO max frame size (0 unknown), seek-probe sizing
@@ -40,17 +42,24 @@ type Decoder struct {
 	frame      frame.Frame
 	probeFrame frame.Frame  // scratch frame decoded by seek probes
 	probeBuf   []byte       // reusable seek-probe read buffer
-	resyncR    bitio.Reader // reusable scratch reader for the resync scan (avoids per-probe alloc)
+	resyncR    bitio.Reader // reusable scratch reader for seek probes and the resync scan
+	scanRR     bytes.Reader // reusable in-window reader for resync candidate decodes
+	resumeRR   bytes.Reader // reusable reader over the resync window's untouched tail
+	resumeJoin joinReader   // tail-then-live-source glue when resuming after a recovery
 	buf        []byte       // packed PCM backing buffer, reused across frames
 	pending    []byte       // unread window into buf
 	bytesPS    int          // bytes per sample = ceil(bps/8)
 	md5        hash.Hash
 	decoded    uint64 // inter-channel samples decoded so far
 	seeked     bool   // a seek happened; disables the end-of-stream MD5 and sample-count checks
+	resyncGap  bool   // a WithResync recovery skipped frames; same effect as seeked
 	skipMD5    bool   // caller opted out of MD5 hashing + verification (SkipMD5Verification)
-	convertTo  int    // WithConvertTo target bit depth, valid only when convertSet
-	convertSet bool   // WithConvertTo was given for this NewDecoder or Reset call
-	outBits    int    // bit depth of the samples Read yields (native when no conversion)
+	resync     bool   // caller opted in to bounded frame resync (WithResync)
+	resyncCfg  ResyncConfig
+	onResync   func(ResyncReport)
+	convertTo  int  // WithConvertTo target bit depth, valid only when convertSet
+	convertSet bool // WithConvertTo was given for this NewDecoder or Reset call
+	outBits    int  // bit depth of the samples Read yields (native when no conversion)
 	done       bool
 	err        error
 }
@@ -163,6 +172,20 @@ func (d *Decoder) applyOptions(op string, opts []DecoderOption) error {
 		}
 		d.outBits = d.convertTo
 	}
+	if d.resync {
+		if d.resyncCfg.MaxScanBytes < 0 || d.resyncCfg.MaxFalseSyncs < 0 {
+			err := fmt.Errorf("go-flac/pcm: %s: WithResync: negative MaxScanBytes %d or MaxFalseSyncs %d: %w", op, d.resyncCfg.MaxScanBytes, d.resyncCfg.MaxFalseSyncs, flac.ErrUnsupported)
+			d.clearStream()
+			d.err = err
+			return err
+		}
+		if d.resyncCfg.MaxScanBytes == 0 {
+			d.resyncCfg.MaxScanBytes = defaultMaxResyncScan
+		}
+		if d.resyncCfg.MaxFalseSyncs == 0 {
+			d.resyncCfg.MaxFalseSyncs = defaultMaxFalseSyncs
+		}
+	}
 	return nil
 }
 
@@ -208,6 +231,16 @@ func (d *Decoder) init(op string, r io.Reader) error {
 		d.err = err // poisoned, but a later Reset clears this and recovers the decoder
 		return err
 	}
+	// The bit-reader coordinate of the first audio byte: BytesRead counts from the
+	// reader's base position, which is zero for a fresh stream and the seek landing
+	// offset after land. Resync reports subtract it to express offsets relative to
+	// the audio region.
+	d.audioCoord = d.br.BytesRead()
+	// Block and frame bounds are stream metadata, independent of seekability: the
+	// resync sample-number math needs the fixed block size on a forward-only source
+	// too, so derive them here rather than inside the seekable-only branch.
+	d.nominalBlock = sm.MaxBlock
+	d.maxFrame = sm.MaxFrame
 
 	if seekable {
 		audioStart := base + d.br.BytesRead()
@@ -227,8 +260,6 @@ func (d *Decoder) init(op string, r io.Reader) error {
 			d.seekable = true
 			d.audioStart = audioStart
 			d.streamEnd = streamEnd
-			d.nominalBlock = sm.MaxBlock
-			d.maxFrame = sm.MaxFrame
 			d.seekPoints = sm.SeekPoints
 		}
 		// If serr != nil the source advertises io.Seeker but cannot be measured (no
@@ -258,10 +289,14 @@ func (d *Decoder) clearStream() {
 	d.pending = nil
 	d.decoded = 0
 	d.seeked = false
+	d.resyncGap = false
 	// Re-derive the MD5 and conversion policy each init: NewDecoder and Reset apply their
 	// options after init, so a reused decoder honors the current call's options, not a
 	// prior call's.
 	d.skipMD5 = false
+	d.resync = false
+	d.resyncCfg = ResyncConfig{}
+	d.onResync = nil
 	d.convertTo, d.convertSet = 0, false
 	d.outBits = 0
 	d.done = false
@@ -269,6 +304,7 @@ func (d *Decoder) clearStream() {
 	d.rs = nil
 	d.seekable = false
 	d.audioStart = 0
+	d.audioCoord = 0
 	d.streamEnd = 0
 	d.nominalBlock = 0
 	d.maxFrame = 0
@@ -565,6 +601,9 @@ func (d *Decoder) land(landStart, target, fs int64) (int64, error) {
 		d.br = bitio.NewReaderSize(d.rs, streamReadBlock)
 	}
 	d.br.ResetAt(d.rs, landStart)
+	// BytesRead now counts from the landing offset, so re-anchor the audio-region
+	// origin for any resync report made after this seek.
+	d.audioCoord = d.audioStart
 	d.seeked = true
 	d.done = false
 	d.err = nil
@@ -624,10 +663,21 @@ func (d *Decoder) decodeNextFrame() error {
 	if d.done {
 		return io.EOF
 	}
+	// Capture the coordinate before the frame consumes any byte, so a failure can
+	// name the frame that triggered a resync and the report's offsets stay exact.
+	frameStart := d.br.BytesRead()
 	err := frame.Decode(d.br, d.info, &d.frame)
 	if err != nil {
 		if errors.Is(err, io.EOF) {
 			return d.finish() // clean end at a frame boundary
+		}
+		if d.resync {
+			// Bounded forward recovery: find the next CRC-valid frame that agrees
+			// with STREAMINFO and resume there instead of terminating the decode.
+			if rerr := d.tryResync(frameStart, err); rerr != nil {
+				return rerr // sticky; tryResync set d.err and dropped d.br
+			}
+			return d.deliverRecovered()
 		}
 		if errors.Is(err, io.ErrUnexpectedEOF) {
 			// Mid-frame cut: surface ErrTruncatedStream, keep io.ErrUnexpectedEOF in chain.
@@ -637,12 +687,28 @@ func (d *Decoder) decodeNextFrame() error {
 		return err
 	}
 	if err := checkFrameStreamInfo("Decoder", &d.frame, d.info); err != nil {
+		if d.resync {
+			if rerr := d.tryResync(frameStart, err); rerr != nil {
+				return rerr
+			}
+			return d.deliverRecovered()
+		}
 		d.err = err
 		return err
 	}
 	d.decoded += uint64(d.frame.BlockSize)
 	// MD5 is meaningless once frames have been skipped, or when opted out.
-	d.packFrame(!d.seeked && !d.skipMD5)
+	d.packFrame(!d.seeked && !d.resyncGap && !d.skipMD5)
+	d.pending = d.buf
+	return nil
+}
+
+// deliverRecovered packs and exposes the frame a successful resync decoded into
+// d.frame. tryResync positioned d.br just past it and fired the report; integrity
+// hashing stays off for the rest of this stream because frames were skipped.
+func (d *Decoder) deliverRecovered() error {
+	d.decoded += uint64(d.frame.BlockSize)
+	d.packFrame(false)
 	d.pending = d.buf
 	return nil
 }
@@ -686,7 +752,7 @@ func (d *Decoder) packFrame(hashNative bool) {
 // the sample count, when not seeked, and marks the decoder done.
 func (d *Decoder) finish() error {
 	d.done = true
-	if !d.seeked {
+	if !d.seeked && !d.resyncGap {
 		var zero [16]byte
 		if !d.skipMD5 && d.info.MD5 != zero {
 			var sum [16]byte

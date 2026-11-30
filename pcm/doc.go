@@ -28,6 +28,18 @@
 // sticky in the same way. SeekToSample does not skip such a frame: a seek whose
 // target lies in it fails with the same error.
 //
+// A decoder built with WithResync turns a mid-stream frame failure into a bounded
+// recovery instead of a terminal error: after a CRC, format, range, STREAMINFO or
+// truncation failure it scans byte-aligned forward for the next complete frame
+// that is CRC-valid and agrees with STREAMINFO, resumes decoding there, and
+// reports the skipped byte range plus the recovered frame's first sample through
+// a callback. The scan is capped by ResyncConfig.MaxScanBytes and
+// ResyncConfig.MaxFalseSyncs and by the physical end of the source, and runs on a
+// plain io.Reader by reusing the decoder's buffered bytes, so a non-seekable
+// network source needs no rewind. Hitting a cap returns flac.ErrResyncLimit; a
+// source that ends inside the damaged region returns flac.ErrTruncatedStream.
+// Without WithResync decoding stays strictly fail-fast.
+//
 // Native output is right-aligned at the stream's own bit depth in ceil(bits/8)
 // bytes per sample, so 12-bit audio arrives in 2-byte samples at 12-bit scale.
 // WithConvertTo normalises to a fixed width (8, 16, 24 or 32 bits) by shifting,

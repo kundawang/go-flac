@@ -16,6 +16,8 @@ import (
 // tolerate it; emitting explicit codes is what every mainstream encoder does.
 // Rates or depths with no dedicated code fall back to 0. It is the inverse of
 // readHeaderBody.
+//
+//nolint:dupl // intentional: the variable-blocksize test header (resync_variable_test.go) tracks this field by field, differing only in blocking bit and coded number
 func writeFrameHeader(bw *bitio.Writer, blockSize, chCode, sampleRate, bitDepth int, frameNum uint64) {
 	start := len(bw.Bytes())
 	bw.WriteBits(syncCode, 14)

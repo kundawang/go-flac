@@ -46,6 +46,15 @@ var (
 	// another layout; the reference flac command-line decoder rejects these frames
 	// too. A stream that changes format mid-stream stops at its first such frame.
 	ErrStreamInfoMismatch = errors.New("go-flac: frame sample rate, channel count or bit depth disagrees with STREAMINFO")
+	// ErrResyncLimit means a decoder started with WithResync could not recover a
+	// CRC-valid frame that agrees with STREAMINFO inside the configured bounds: the
+	// byte scan reached MaxScanBytes, or the scan passed MaxFalseSyncs sync-looking
+	// candidates none of which decoded to a valid frame. It is a resource bound, like
+	// pcm.ErrDecodeLimit, not a verdict that the stream is corrupt: a later frame may
+	// still be valid beyond the bound. A stream that simply ends inside the damaged
+	// region reports flac.ErrTruncatedStream instead, when the cut frame can no longer
+	// be completed.
+	ErrResyncLimit = errors.New("go-flac: frame resync scan exhausted its bounds")
 )
 
 // StreamInfo describes a FLAC stream's global properties, mirroring the

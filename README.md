@@ -202,6 +202,38 @@ enc, err := pcm.NewEncoder(w, pcm.Config{SampleRate: 44100, BitDepth: 16, Channe
 // pcm.MaxSampleRate (655350 Hz) is the highest sample rate the encoder accepts.
 ```
 
+### Recovering a damaged stream (bounded frame resync)
+
+A network recording can lose bytes in the middle of a frame. Strict decoding stops
+at the first frame that fails its CRC; `WithResync` instead scans forward to the
+next intact frame and continues, so the audio after the gap is still exported. It
+is opt-in, so the default decode behaviour is unchanged.
+
+```go
+import "github.com/tphakala/go-flac"
+
+dec, err := pcm.NewDecoder(r, pcm.WithResync(pcm.ResyncConfig{
+	// MaxScanBytes:  at most this many bytes are scanned from the failed frame
+	// (zero selects the 16 MiB default). A scan past it returns flac.ErrResyncLimit.
+	// MaxFalseSyncs: at most this many rejected sync-looking pairs (default 4096).
+}, func(rep pcm.ResyncReport) {
+	// Called once per recovery, before the recovered frame's PCM is returned.
+	log.Printf("skipped %d bytes; resumed at sample %d (frame offset %d)",
+		rep.SkippedBytes, rep.FirstSample, rep.RecoveredFrameOffset)
+}))
+```
+
+The scan accepts only a frame that passes its header CRC-8 and frame CRC-16,
+decodes inside its bit depth, and agrees with STREAMINFO, so it never resumes on a
+false sync inside residual data. It works on a plain `io.Reader`, including a
+non-seekable network source, because the decoder's buffered bytes are reused rather
+than rewound. The samples covered by the skipped bytes are lost; skipping frames
+also disables the end-of-stream MD5 and declared sample-count checks for the rest of
+that decode, as a seek does. A source that ends inside the damaged region returns
+`flac.ErrTruncatedStream` (wrapping `io.ErrUnexpectedEOF` for a cut frame); running
+past either bound returns `flac.ErrResyncLimit`. Every outcome is bounded, so the
+scan cannot loop forever or allocate without limit.
+
 ## Command-line example
 
 `cmd/wav2flac` encodes a PCM WAV file to FLAC with the streaming encoder. It is a

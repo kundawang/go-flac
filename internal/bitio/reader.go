@@ -161,9 +161,48 @@ func (r *Reader) SetTap(fn func(byte)) {
 	r.SetTapper(TapFunc(fn))
 }
 
+// Source returns the byte source the Reader currently draws from, as set by the
+// last Reset or ResetAt. It lets a caller that must reconstruct the unconsumed
+// stream (the forward resync scan) keep reading from exactly where the Reader
+// was, including any wrapper layered in by a previous reconstruction.
+func (r *Reader) Source() io.Reader { return r.src }
+
 // ByteAligned reports whether the next bit starts a fresh byte. The accumulator
 // can hold several whole buffered bytes, so alignment is nbits&7==0, not nbits==0.
 func (r *Reader) ByteAligned() bool { return r.nbits&7 == 0 }
+
+// AppendUnread appends every source byte the Reader has pulled from its source but
+// has not yet fully consumed, in stream order, to dst, and returns the extended
+// slice. It is the forward-only counterpart of a seek-back: a caller whose frame
+// decode failed partway needs the bytes still held inside the Reader to start a
+// resync scan without an io.Seeker. The bytes are copied, so the result is
+// independent of the Reader's later refills.
+//
+// A partially consumed source byte is appended with its unconsumed bits kept in
+// their original high positions and the consumed low bits zeroed, because the
+// accumulator is left-aligned. That can never equal the 0xFF lead byte of a frame
+// sync (its consumed low bits are zero), and FLAC frames start byte aligned, so
+// the resync scan only ever matches on a whole-byte boundary that follows this
+// partial byte; the partial byte itself cannot create a false match.
+func (r *Reader) AppendUnread(dst []byte) []byte {
+	// Unconsumed bits in the accumulator come first in stream order: nbits valid
+	// bits occupy its top nbits positions. Whole bytes read out high word first;
+	// the final partial byte keeps its left-aligned unconsumed bits as-is.
+	if r.nbits > 0 {
+		acc, n := r.acc, r.nbits
+		for n >= 8 {
+			dst = append(dst, byte(acc>>56))
+			acc <<= 8
+			n -= 8
+		}
+		if n > 0 {
+			dst = append(dst, byte(acc>>56))
+		}
+	}
+	// Whole, untouched bytes still in the owned buffer but not yet shifted into the
+	// accumulator follow the accumulator's bytes.
+	return append(dst, r.buf[r.r:r.w]...)
+}
 
 // BytesRead returns the number of whole bytes consumed from the source, seeded by
 // basePos. It is exact at a byte boundary (nbits&7==0), which is the only time
