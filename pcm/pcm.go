@@ -53,4 +53,20 @@ type Config struct {
 	// block is written only when Tags is non-empty or Vendor is set, so the default
 	// (no tags, no vendor) stays byte-identical to a stream with no tags at all.
 	Vendor string
+
+	// Applications, when non-empty, makes the streaming Encoder and the one-shot
+	// EncodeInterleaved write one APPLICATION metadata block per entry, in order,
+	// between STREAMINFO and any VORBIS_COMMENT block, so private producer data
+	// (for example a recorder's timecode) survives the transcode. IDs, payloads,
+	// and order are preserved exactly, and duplicate IDs are allowed. Each block's
+	// payload must fit the metadata block limit (meta.MaxMetadataBodyLen-4 bytes),
+	// and the whole list must stay within the decoder's retention limits
+	// (meta.MaxApplicationBlocks blocks, meta.MaxApplicationPayloadBytes total
+	// payload) so a stream this encoder writes always round-trips through
+	// Decoder.Applications intact; a violation is an error at NewEncoder, Reset,
+	// or EncodeInterleaved time, before any bytes reach the sink. The empty
+	// default writes no APPLICATION blocks, leaving the output byte-identical to
+	// a stream without them. FrameEncoder writes no metadata region and ignores
+	// Applications entirely.
+	Applications []flac.ApplicationBlock
 }

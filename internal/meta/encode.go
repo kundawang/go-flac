@@ -60,3 +60,14 @@ func SeekTablePlaceholder(n int) []byte {
 	}
 	return EncodeSeekPoints(pts)
 }
+
+// EncodeApplicationBody returns the APPLICATION block body for one block: the
+// 4-byte application ID followed by the raw payload. The caller must ensure
+// 4+len(data) fits the 24-bit metadata block length (see MaxMetadataBodyLen);
+// the pcm encoder validates this before writing.
+func EncodeApplicationBody(id [4]byte, data []byte) []byte {
+	out := make([]byte, 4+len(data))
+	copy(out, id[:])
+	copy(out[4:], data)
+	return out
+}

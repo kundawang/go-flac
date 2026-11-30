@@ -15,11 +15,26 @@ const (
 	typeStreamInfo = 0
 	// TypePadding is the PADDING metadata block type.
 	TypePadding = 1
+	// TypeApplication is the APPLICATION metadata block type.
+	TypeApplication = 2
 	// TypeSeekTable is the SEEKTABLE metadata block type.
 	TypeSeekTable = 3
-	// TypeVorbisComment (4) is parsed for its vendor string and tags; 2 APPLICATION,
+	// TypeVorbisComment (4) is parsed for its vendor string and tags;
 	// 5 CUESHEET, 6 PICTURE are recognized and skipped by length; 127 is invalid.
 	typeInvalid = 127
+)
+
+// Retention limits for APPLICATION blocks. A metadata block length is 24 bits, so
+// one block body is already bounded (16 MiB - 1), but a stream may carry any number
+// of blocks; these caps bound the total memory ReadMetadata will retain for them
+// regardless of how many blocks an untrusted stream declares. Blocks past either
+// cap are consumed and dropped, in stream order, so decoding never fails over them.
+const (
+	// MaxApplicationBlocks is the maximum number of APPLICATION blocks retained.
+	MaxApplicationBlocks = 64
+	// MaxApplicationPayloadBytes is the maximum total APPLICATION payload bytes
+	// retained (the 4-byte IDs are not counted against it).
+	MaxApplicationPayloadBytes = 1 << 20 // 1 MiB
 )
 
 // ReadMetadata reads the stream marker (skipping a leading ID3v2 tag if present)
@@ -40,6 +55,7 @@ func readMetadata(br *bitio.Reader) (StreamMeta, error) {
 	var sm StreamMeta
 	haveStreamInfo := false
 	first := true
+	appBudget := MaxApplicationPayloadBytes
 	for {
 		last, btype, length, err := readBlockHeader(br)
 		if err != nil {
@@ -75,6 +91,15 @@ func readMetadata(br *bitio.Reader) (StreamMeta, error) {
 				return StreamMeta{}, err
 			}
 			sm.SeekPoints = pts
+		case TypeApplication:
+			app, kept, err := readApplication(br, int(length), len(sm.Applications), appBudget)
+			if err != nil {
+				return StreamMeta{}, err // a short read is stream truncation, not a bad block
+			}
+			if kept {
+				sm.Applications = append(sm.Applications, app)
+				appBudget -= len(app.Data)
+			}
 		case TypeVorbisComment:
 			body, err := readBytes(br, int(length))
 			if err != nil {
@@ -181,4 +206,37 @@ func readBytes(br *bitio.Reader, n int) ([]byte, error) {
 		out[i] = byte(b)
 	}
 	return out, nil
+}
+
+// readApplication consumes one APPLICATION block body of length bytes (the header
+// has already been read) and returns it as a flac.ApplicationBlock. kept reports
+// whether the block was retained: a block is dropped, but still fully consumed,
+// when its body is shorter than the 4-byte ID (malformed, but not fatal — the
+// block was skipped entirely before APPLICATION was parsed, so rejecting the
+// stream would newly reject files that used to decode), when count blocks have
+// already been retained (MaxApplicationBlocks), or when its payload would exceed
+// the remaining retention budget (MaxApplicationPayloadBytes). A truncated body
+// is a corrupt stream and always an error.
+func readApplication(br *bitio.Reader, length, count, budget int) (app flac.ApplicationBlock, kept bool, err error) {
+	if length < 4 {
+		// Too short to hold the ID: consume the bytes and drop the block.
+		return flac.ApplicationBlock{}, false, skipBytes(br, length)
+	}
+	id, err := readBytes(br, 4)
+	if err != nil {
+		return flac.ApplicationBlock{}, false, err
+	}
+	payloadLen := length - 4
+	if count >= MaxApplicationBlocks || payloadLen > budget {
+		// Over a retention cap: consume and drop. The payload is skipped byte-wise
+		// rather than read into a buffer, so a dropped block allocates nothing.
+		return flac.ApplicationBlock{}, false, skipBytes(br, payloadLen)
+	}
+	data, err := readBytes(br, payloadLen)
+	if err != nil {
+		return flac.ApplicationBlock{}, false, err
+	}
+	copy(app.ID[:], id)
+	app.Data = data
+	return app, true, nil
 }

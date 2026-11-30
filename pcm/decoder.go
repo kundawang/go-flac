@@ -23,13 +23,14 @@ type Decoder struct {
 	info     flac.StreamInfo
 	seekable bool
 
-	audioStart   int64            // absolute byte offset of the first frame
-	streamEnd    int64            // absolute file size
-	nominalBlock int              // STREAMINFO max block size; fixed-blocksize nominal
-	maxFrame     int              // STREAMINFO max frame size (0 unknown), seek-probe sizing
-	seekPoints   []meta.SeekPoint // parsed SEEKTABLE points (nil when absent); narrows seeks
-	vendor       string           // VORBIS_COMMENT vendor string ("" when absent)
-	comments     []string         // VORBIS_COMMENT "NAME=value" fields (nil when absent)
+	audioStart   int64                   // absolute byte offset of the first frame
+	streamEnd    int64                   // absolute file size
+	nominalBlock int                     // STREAMINFO max block size; fixed-blocksize nominal
+	maxFrame     int                     // STREAMINFO max frame size (0 unknown), seek-probe sizing
+	seekPoints   []meta.SeekPoint        // parsed SEEKTABLE points (nil when absent); narrows seeks
+	vendor       string                  // VORBIS_COMMENT vendor string ("" when absent)
+	comments     []string                // VORBIS_COMMENT "NAME=value" fields (nil when absent)
+	apps         []flac.ApplicationBlock // retained APPLICATION blocks (nil when absent)
 
 	frame      frame.Frame
 	probeFrame frame.Frame  // scratch frame decoded by seek probes
@@ -137,6 +138,7 @@ func (d *Decoder) init(op string, r io.Reader) error {
 	d.seekPoints = nil
 	d.vendor = ""
 	d.comments = nil
+	d.apps = nil
 
 	sm, err := meta.ReadMetadata(d.br)
 	if err != nil {
@@ -180,6 +182,7 @@ func (d *Decoder) init(op string, r io.Reader) error {
 	// stream carried a VORBIS_COMMENT block.
 	d.vendor = sm.Vendor
 	d.comments = sm.Comments
+	d.apps = sm.Applications
 	return nil
 }
 
@@ -207,6 +210,25 @@ func (d *Decoder) Tags() []flac.Tag {
 		tags[i] = flac.Tag{Name: name, Value: value}
 	}
 	return tags
+}
+
+// Applications returns the stream's APPLICATION metadata blocks in stream order,
+// each with its four-byte application ID and raw payload. It returns nil when the
+// stream carried no APPLICATION blocks. Duplicate IDs and empty payloads are
+// preserved as stored. Retention is bounded: at most meta.MaxApplicationBlocks
+// blocks and meta.MaxApplicationPayloadBytes of total payload are kept, and a
+// block whose body is shorter than its 4-byte ID is dropped; blocks past those
+// limits are skipped during header parsing, so a hostile stream cannot drive an
+// unbounded allocation here. The returned slice is a fresh copy of the block
+// list (the payload buffers are shared with the decoder, which never mutates
+// them), so reordering or replacing entries does not affect the decoder.
+func (d *Decoder) Applications() []flac.ApplicationBlock {
+	if len(d.apps) == 0 {
+		return nil
+	}
+	out := make([]flac.ApplicationBlock, len(d.apps))
+	copy(out, d.apps)
+	return out
 }
 
 // probeChunkDefault sizes seek-probe reads when STREAMINFO max frame size is unknown.

@@ -27,6 +27,10 @@ type StreamMeta struct {
 	SeekPoints []SeekPoint
 	Vendor     string   // VORBIS_COMMENT vendor string ("" when absent)
 	Comments   []string // VORBIS_COMMENT "NAME=value" fields (nil when absent)
+	// Applications holds the retained APPLICATION blocks in stream order (nil when
+	// none). Retention is bounded by MaxApplicationBlocks and
+	// MaxApplicationPayloadBytes; blocks past those caps are dropped.
+	Applications []flac.ApplicationBlock
 }
 
 // SeekPointBytes is the on-disk size of one SEEKTABLE point.

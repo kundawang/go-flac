@@ -212,6 +212,37 @@ func buildVorbisComment(op string, cfg Config) ([]byte, error) {
 	return meta.EncodeVorbisComment(vendor, comments), nil
 }
 
+// buildApplicationBlocks validates cfg.Applications and returns the encoded block
+// bodies in order. op names the caller for error messages. A block is rejected
+// when its payload would overflow the 24-bit metadata block length (the body is
+// the 4-byte ID plus the payload), and the list as a whole is rejected when it
+// exceeds the decoder's retention limits (meta.MaxApplicationBlocks blocks,
+// meta.MaxApplicationPayloadBytes of payload), so a stream written by this
+// encoder always round-trips through Decoder.Applications without silent drops.
+// Validation happens before any bytes reach the sink, and the sizes are summed
+// in int64 so a huge payload count cannot overflow the running total.
+func buildApplicationBlocks(op string, cfg Config) ([][]byte, error) {
+	if len(cfg.Applications) == 0 {
+		return nil, nil
+	}
+	if len(cfg.Applications) > meta.MaxApplicationBlocks {
+		return nil, fmt.Errorf("go-flac/pcm: %s: %d APPLICATION blocks exceed the %d-block limit", op, len(cfg.Applications), meta.MaxApplicationBlocks)
+	}
+	bodies := make([][]byte, len(cfg.Applications))
+	var total int64
+	for i, a := range cfg.Applications {
+		if len(a.Data) > meta.MaxMetadataBodyLen-4 {
+			return nil, fmt.Errorf("go-flac/pcm: %s: APPLICATION block %d payload is %d bytes, exceeds the %d-byte metadata block limit", op, i, len(a.Data), meta.MaxMetadataBodyLen-4)
+		}
+		total += int64(len(a.Data))
+		if total > meta.MaxApplicationPayloadBytes {
+			return nil, fmt.Errorf("go-flac/pcm: %s: APPLICATION payloads total %d bytes, exceeds the %d-byte retention limit", op, total, meta.MaxApplicationPayloadBytes)
+		}
+		bodies[i] = meta.EncodeApplicationBody(a.ID, a.Data)
+	}
+	return bodies, nil
+}
+
 // init (re)initializes e to write a fresh FLAC stream to w using cfg. It backs
 // NewEncoder (on a zero-valued Encoder), Reset (on a previously used one), and the
 // one-shot EncodeInterleaved path; op names the calling API for error messages.
@@ -308,17 +339,27 @@ func (e *Encoder) init(op string, w io.Writer, cfg Config, knownMD5 *[16]byte) e
 }
 
 // writeInitialMetadata writes the stream marker and the up-front metadata region to
-// e.w: STREAMINFO, an optional VORBIS_COMMENT block, and (when a seek table is
-// requested) the SEEKTABLE placeholder plus PADDING. It is split out of init to keep
-// that method's control flow legible; it reads the config already stored in e.cfg.
+// e.w: STREAMINFO, any APPLICATION blocks (in config order), an optional
+// VORBIS_COMMENT block, and (when a seek table is requested) the SEEKTABLE
+// placeholder plus PADDING. It is split out of init to keep that method's control
+// flow legible; it reads the config already stored in e.cfg.
 func (e *Encoder) writeInitialMetadata(op string) error {
 	w, cfg := e.w, e.cfg
 
-	// Build the VORBIS_COMMENT block (if requested) before writing anything, so a bad
-	// tag name or an oversized block fails before any bytes reach the sink. It is
-	// written after STREAMINFO and, when a SEEKTABLE is present, before it: the
-	// SEEKTABLE shrink in Close depends on SEEKTABLE being immediately followed by the
-	// last=1 PADDING block, so nothing may come between them.
+	// Build the APPLICATION and VORBIS_COMMENT blocks (if requested) before writing
+	// anything, so an oversized block or a bad tag name fails before any bytes reach
+	// the sink. APPLICATION blocks are written after STREAMINFO and before
+	// VORBIS_COMMENT; both precede the SEEKTABLE: the SEEKTABLE shrink in Close
+	// depends on SEEKTABLE being immediately followed by the last=1 PADDING block,
+	// so nothing may come between them.
+	appBodies, err := buildApplicationBlocks(op, cfg)
+	if err != nil {
+		return err
+	}
+	appLen := 0
+	for _, b := range appBodies {
+		appLen += 4 + len(b)
+	}
 	var vcBody []byte
 	if wantVorbisComment(cfg) {
 		b, err := buildVorbisComment(op, cfg)
@@ -326,6 +367,21 @@ func (e *Encoder) writeInitialMetadata(op string) error {
 			return err
 		}
 		vcBody = b
+	}
+
+	// writeApps emits the APPLICATION blocks. last flags whether the final block
+	// may carry the last-block flag (true only when nothing follows it).
+	writeApps := func(last bool) error {
+		for i, b := range appBodies {
+			isLast := last && i == len(appBodies)-1
+			if _, err := w.Write(meta.EncodeBlockHeader(isLast, meta.TypeApplication, len(b))); err != nil {
+				return fmt.Errorf("go-flac/pcm: %s: write APPLICATION header: %w", op, err)
+			}
+			if _, err := w.Write(b); err != nil {
+				return fmt.Errorf("go-flac/pcm: %s: write APPLICATION body: %w", op, err)
+			}
+		}
+		return nil
 	}
 
 	if cfg.SeekTableInterval > 0 {
@@ -354,6 +410,9 @@ func (e *Encoder) writeInitialMetadata(op string) error {
 		if err := meta.WriteStreamHeaderEx(w, siBody, false); err != nil { // last=0
 			return fmt.Errorf("go-flac/pcm: %s: write STREAMINFO: %w", op, err)
 		}
+		if err := writeApps(false); err != nil { // last=0: SEEKTABLE and PADDING follow
+			return err
+		}
 		vcLen := 0
 		if vcBody != nil {
 			if _, err := w.Write(meta.EncodeBlockHeader(false, meta.TypeVorbisComment, len(vcBody))); err != nil { // last=0
@@ -369,8 +428,9 @@ func (e *Encoder) writeInitialMetadata(op string) error {
 			return fmt.Errorf("go-flac/pcm: %s: write SEEKTABLE header: %w", op, err)
 		}
 		// SEEKTABLE body offset = "fLaC" + STREAMINFO header (StreamInfoBodyOffset) +
-		// STREAMINFO body + the VORBIS_COMMENT block (0 when absent) + SEEKTABLE header (4).
-		e.seekBodyOff = int64(meta.StreamInfoBodyOffset + meta.StreamInfoBodyLen + vcLen + 4)
+		// STREAMINFO body + the APPLICATION blocks (0 when absent) + the VORBIS_COMMENT
+		// block (0 when absent) + SEEKTABLE header (4).
+		e.seekBodyOff = int64(meta.StreamInfoBodyOffset + meta.StreamInfoBodyLen + appLen + vcLen + 4)
 		if _, err := w.Write(stBody); err != nil {
 			return fmt.Errorf("go-flac/pcm: %s: write SEEKTABLE body: %w", op, err)
 		}
@@ -386,21 +446,30 @@ func (e *Encoder) writeInitialMetadata(op string) error {
 		// Close.
 		blk := upfrontBlockSize(e.ws != nil, cfg)
 		siBody := meta.EncodeStreamInfo(e.si, blk, blk, 0, 0) // frame sizes unknown
-		if vcBody != nil {
-			// STREAMINFO is no longer the last block; the VORBIS_COMMENT block carries the
-			// last-block flag. Close patches only the STREAMINFO body (at StreamInfoBodyOffset),
-			// so the block that follows is undisturbed.
+		switch {
+		case len(appBodies) > 0 || vcBody != nil:
+			// STREAMINFO is no longer the last block. Close patches only the STREAMINFO
+			// body (at StreamInfoBodyOffset), so the blocks that follow are undisturbed.
 			if err := meta.WriteStreamHeaderEx(w, siBody, false); err != nil { // last=0
 				return fmt.Errorf("go-flac/pcm: %s: write STREAMINFO: %w", op, err)
 			}
-			if _, err := w.Write(meta.EncodeBlockHeader(true, meta.TypeVorbisComment, len(vcBody))); err != nil { // last=1
-				return fmt.Errorf("go-flac/pcm: %s: write VORBIS_COMMENT header: %w", op, err)
+			// When no VORBIS_COMMENT follows, the final APPLICATION block carries the
+			// last-block flag.
+			if err := writeApps(vcBody == nil); err != nil {
+				return err
 			}
-			if _, err := w.Write(vcBody); err != nil {
-				return fmt.Errorf("go-flac/pcm: %s: write VORBIS_COMMENT body: %w", op, err)
+			if vcBody != nil {
+				if _, err := w.Write(meta.EncodeBlockHeader(true, meta.TypeVorbisComment, len(vcBody))); err != nil { // last=1
+					return fmt.Errorf("go-flac/pcm: %s: write VORBIS_COMMENT header: %w", op, err)
+				}
+				if _, err := w.Write(vcBody); err != nil {
+					return fmt.Errorf("go-flac/pcm: %s: write VORBIS_COMMENT body: %w", op, err)
+				}
 			}
-		} else if err := meta.WriteStreamHeader(w, siBody); err != nil { // last=1, only block
-			return fmt.Errorf("go-flac/pcm: %s: write STREAMINFO: %w", op, err)
+		default:
+			if err := meta.WriteStreamHeader(w, siBody); err != nil { // last=1, only block
+				return fmt.Errorf("go-flac/pcm: %s: write STREAMINFO: %w", op, err)
+			}
 		}
 	}
 	return nil

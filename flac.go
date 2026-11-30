@@ -39,6 +39,17 @@ type StreamInfo struct {
 	MD5          [16]byte // MD5 of the unencoded audio; all-zero if absent
 }
 
+// ApplicationBlock is one APPLICATION metadata block: a four-byte registered (or
+// private) application ID followed by its raw payload. Recording devices and other
+// producers use these blocks for private data (timecode, cue markers) that the
+// Vorbis-comment tags cannot represent. Blocks are an ordered list rather than a
+// map because the FLAC format preserves order and permits repeated IDs; the
+// payload is opaque to this library and carried verbatim.
+type ApplicationBlock struct {
+	ID   [4]byte // application ID, exactly as stored in the block
+	Data []byte  // raw payload after the ID; may be empty
+}
+
 // Tag is one VORBIS_COMMENT field: a case-insensitive field name and its UTF-8
 // value, carried in the stream as "NAME=value". Tags are an ordered list rather
 // than a map because the FLAC/Vorbis comment format preserves order and permits

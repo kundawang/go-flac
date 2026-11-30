@@ -56,10 +56,10 @@ type FrameEncoder struct {
 // NewFrameEncoder returns a FrameEncoder for cfg. It validates cfg exactly like
 // NewEncoder (sample rate 1..655350, channels 1..8, bit depth 4..32, and any
 // declared TotalSamples within the 36-bit field). Config.CompressionLevel selects
-// the same parameters Encoder uses; the seek-table fields and the Vorbis-comment
-// fields (Tags, Vendor) are ignored, since a frame stream has no metadata region.
-// A container muxing these frames carries any tags in its own box, so Tags/Vendor
-// are neither written nor validated here.
+// the same parameters Encoder uses; the seek-table fields and the metadata fields
+// (Tags, Vendor, Applications) are ignored, since a frame stream has no metadata
+// region. A container muxing these frames carries any tags in its own box, so
+// Tags/Vendor/Applications are neither written nor validated here.
 func NewFrameEncoder(cfg Config) (*FrameEncoder, error) {
 	if err := validateConfig("NewFrameEncoder", cfg); err != nil {
 		return nil, err
