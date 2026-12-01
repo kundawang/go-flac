@@ -148,6 +148,40 @@ encoder can finalize the STREAMINFO MD5, total-sample count, and frame sizes whe
 `Close` is called. A non-seekable writer still produces a valid FLAC stream, but
 those fields are left as "unknown".
 
+### Rewriting tags without re-encoding
+
+`flac.RewriteTags` replaces a stream's VORBIS_COMMENT block while copying the
+compressed audio frames through untouched, so no decoding or re-encoding happens
+and the frame CRCs and STREAMINFO MD5 stay valid. STREAMINFO, SEEKTABLE, PADDING,
+PICTURE, APPLICATION and every other block are preserved; block lengths and
+last-block flags are corrected for the new comment size. A stream without a
+VORBIS_COMMENT block gains one.
+
+```go
+import (
+	"os"
+
+	flac "github.com/tphakala/go-flac"
+)
+
+func retag(in, out *os.File) error {
+	_, err := flac.RewriteTags(out, in, flac.RewriteTagsConfig{
+		// Vendor is optional: the source vendor is kept when Vendor is empty.
+		Tags: []flac.Tag{
+			{Name: "TITLE", Value: "New title"},
+			{Name: "ARTIST", Value: "New artist"},
+		},
+	})
+	return err
+}
+```
+
+An invalid tag name, non-UTF-8 value, or a block exceeding the 24-bit metadata
+length limit fails (`flac.ErrUnsupported`) before any byte is written to the
+destination; the source is never modified. A truncated or malformed source is
+reported via `flac.ErrMissingStreamInfo`, `flac.ErrUnsupported`, or
+`io.ErrUnexpectedEOF`.
+
 API notes:
 
 ```go
