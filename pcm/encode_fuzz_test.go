@@ -19,7 +19,12 @@ func FuzzEncodeRoundTrip(f *testing.F) {
 		bitDepth := []int{8, 16, 24, 28, 32}[int(depthSel)%5]
 		channels := int(chSel%2) + 1
 		level := int(levelSel % 9)
-		cfg := Config{SampleRate: 44100, BitDepth: bitDepth, Channels: channels, CompressionLevel: level}
+		// Alternate fixed and adaptive framing across the fuzz corpus so the
+		// variable-blocksize encoder/decoder path gets the same arbitrary-input
+		// coverage as the fixed path (adaptive only changes frame lengths, never the
+		// decoded samples).
+		cfg := Config{SampleRate: 44100, BitDepth: bitDepth, Channels: channels, CompressionLevel: level,
+			BlockSizeMode: BlockSizeMode(int(levelSel>>3) & 1)}
 
 		frameLen := ((bitDepth + 7) / 8) * channels
 		raw = raw[:len(raw)-len(raw)%frameLen] // whole inter-channel samples only

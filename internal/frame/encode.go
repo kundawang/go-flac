@@ -20,8 +20,10 @@ func apodizationWindow(p Params, n int) []float64 {
 
 // EncodeFrame encodes one frame (one block per channel) into bw and returns the
 // assembled frame bytes. bw is Reset at entry; the returned slice aliases bw's
-// buffer and is valid until the next use of bw.
-func EncodeFrame(bw *bitio.Writer, ws *Workspace, p Params, si flac.StreamInfo, ch [][]int32, frameNum uint64) []byte {
+// buffer and is valid until the next use of bw. number is the frame number for a
+// fixed-blocksize stream (p.VariableBlockSize false) or the absolute inter-channel
+// sample index of the frame's first sample for a variable-blocksize stream.
+func EncodeFrame(bw *bitio.Writer, ws *Workspace, p Params, si flac.StreamInfo, ch [][]int32, number uint64) []byte {
 	bw.Reset()
 	bs := len(ch[0])
 	bps := si.BitDepth
@@ -29,14 +31,14 @@ func EncodeFrame(bw *bitio.Writer, ws *Workspace, p Params, si flac.StreamInfo, 
 
 	switch {
 	case nch == 2 && p.Stereo != StereoIndependent && bps <= 24:
-		encodeStereo(bw, ws, p, si.SampleRate, bps, bs, ch[0], ch[1], frameNum)
+		encodeStereo(bw, ws, p, si.SampleRate, bps, bs, ch[0], ch[1], number)
 	case nch == 2 && p.Stereo != StereoIndependent && bps >= 25:
-		encodeStereo64(bw, ws, p, si.SampleRate, bps, bs, ch[0], ch[1], frameNum)
+		encodeStereo64(bw, ws, p, si.SampleRate, bps, bs, ch[0], ch[1], number)
 	case bps >= 25:
 		// Wide path (independent, mono, or multichannel): residuals can exceed int32,
 		// so upcast each channel to int64 before planning and writing.
 		window := ws.window(p, bs)
-		writeFrameHeader(bw, bs, nch-1, si.SampleRate, bps, frameNum)
+		writeFrameHeaderEx(bw, bs, nch-1, si.SampleRate, bps, number, p.VariableBlockSize)
 		buf := ws.ensureL64(bs) // reuse l64; never runs in same frame as encodeStereo64
 		for c := range nch {
 			for i := range bs {
@@ -48,7 +50,7 @@ func EncodeFrame(bw *bitio.Writer, ws *Workspace, p Params, si flac.StreamInfo, 
 		finishFrame(bw)
 	default:
 		window := ws.window(p, bs)
-		writeFrameHeader(bw, bs, nch-1, si.SampleRate, bps, frameNum)
+		writeFrameHeaderEx(bw, bs, nch-1, si.SampleRate, bps, number, p.VariableBlockSize)
 		for c := range nch {
 			plan := planSubframe(ws, 0, ch[c], bps, p, window)
 			writeSubframe(bw, ws, ch[c], bps, &plan, p)
@@ -71,7 +73,7 @@ const (
 // encodeStereo selects a channel assignment by estimated bits and writes it.
 //
 //nolint:dupl // intentional: typed parallel of encodeStereo64
-func encodeStereo(bw *bitio.Writer, ws *Workspace, p Params, sampleRate, bps, bs int, l, r []int32, frameNum uint64) {
+func encodeStereo(bw *bitio.Writer, ws *Workspace, p Params, sampleRate, bps, bs int, l, r []int32, number uint64) {
 	side := ws.ensureSide(bs)
 	mid := ws.ensureMid(bs)
 	for i := range l {
@@ -111,7 +113,7 @@ func encodeStereo(bw *bitio.Writer, ws *Workspace, p Params, sampleRate, bps, bs
 		}
 	}
 
-	writeFrameHeader(bw, bs, chCode, sampleRate, bps, frameNum)
+	writeFrameHeaderEx(bw, bs, chCode, sampleRate, bps, number, p.VariableBlockSize)
 	switch chCode {
 	case chLeftSide:
 		writeSubframe(bw, ws, l, bps, &planL, p)
@@ -139,7 +141,7 @@ func finishFrame(bw *bitio.Writer) {
 // arrive as int32 and are upcast to int64 before wide-domain decorrelation.
 //
 //nolint:dupl // intentional: typed parallel of encodeStereo
-func encodeStereo64(bw *bitio.Writer, ws *Workspace, p Params, sampleRate, bps, bs int, l32, r32 []int32, frameNum uint64) {
+func encodeStereo64(bw *bitio.Writer, ws *Workspace, p Params, sampleRate, bps, bs int, l32, r32 []int32, number uint64) {
 	l := ws.ensureL64(bs)
 	r := ws.ensureR64(bs)
 	side := ws.ensureSide64(bs)
@@ -180,7 +182,7 @@ func encodeStereo64(bw *bitio.Writer, ws *Workspace, p Params, sampleRate, bps, 
 		}
 	}
 
-	writeFrameHeader(bw, bs, chCode, sampleRate, bps, frameNum)
+	writeFrameHeaderEx(bw, bs, chCode, sampleRate, bps, number, p.VariableBlockSize)
 	switch chCode {
 	case chLeftSide:
 		writeSubframe64(bw, ws, l, bps, &planL, p)

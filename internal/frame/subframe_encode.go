@@ -8,6 +8,84 @@ import (
 	"github.com/tphakala/go-flac/internal/rice"
 )
 
+// EstimateSubframeBits returns a cheap, allocation-free estimate of the encoded
+// bit size of one subframe for samples s at the given bit depth, using the fixed
+// predictors (orders 0..4) and Rice residual pricing only. It is used by the pcm
+// encoder's adaptive-block-size chooser to compare candidate frame lengths; it
+// does not model constant/verbatim/LPC subframes, so it is only a ranking proxy
+// and never affects the actual encoded bytes. scratch must have len >= len(s) and
+// is used for the residual of each candidate order.
+//
+// The cost is accumulated and compared in uint64 so a wide-bit-depth block whose
+// residual sum exceeds 32 bits yields the same estimate (and thus the same
+// adaptive choice) on 32- and 64-bit hosts; the returned value saturates at the
+// largest int. The estimate is only ever compared against another estimate, so
+// saturation preserves ordering for the astronomically large costs it guards.
+func EstimateSubframeBits(s []int32, bps int, scratch []int32) int {
+	if len(s) == 0 {
+		return 0
+	}
+	if allEqual(s) {
+		return 1 + 6 + 1 + bps // CONSTANT subframe
+	}
+	wasted := wastedBits(s)
+	if wasted >= bps {
+		wasted = bps - 1
+	}
+	eff := bps - wasted
+	hdr := 1 + 6 + 1
+	if wasted > 0 {
+		hdr += wasted
+	}
+	var shifted []int32
+	if wasted == 0 {
+		shifted = s
+	} else {
+		shifted = scratch[:len(s)]
+		for i, v := range s {
+			shifted[i] = v >> uint(wasted)
+		}
+	}
+
+	maxOrder := min(4, len(shifted)-1)
+	var res [5]uint64
+	lpc.FixedAbsSums(shifted, &res)
+	best := ^uint64(0)
+	for o := 0; o <= maxOrder; o++ {
+		// zigzag is ~2|r|; EstimateRiceBits wants the zigzag sum. The warmup samples
+		// (o of them) are also emitted at eff bits each. Compute the Rice term in
+		// uint64 (see above) rather than through EstimateRiceBits' int result.
+		b := uint64(hdr+o*eff) + estimateRiceBits64(2*res[o], len(shifted)-o)
+		if b < best {
+			best = b
+		}
+	}
+	if best > uint64(maxInt) {
+		return maxInt
+	}
+	return int(best)
+}
+
+// maxInt is the largest value an int can hold on this platform.
+const maxInt = int(^uint(0) >> 1)
+
+// estimateRiceBits64 is the uint64-saturating form of rice.EstimateRiceBits: it
+// returns the same value for in-range costs, but the Rice term is computed and
+// accumulated in uint64 so it cannot wrap on a 32-bit host for wide-bit-depth
+// blocks. It is used only by the adaptive-mode cost estimator.
+func estimateRiceBits64(zz uint64, n int) uint64 {
+	if n <= 0 {
+		return 0
+	}
+	k := 0
+	if mean := zz / uint64(n); mean > 0 {
+		k = bits.Len64(mean) - 1
+	}
+	// n*(1+k) and zz>>k are both tiny relative to 2^64 for any real block; add in
+	// uint64 so the sum cannot overflow int on a 32-bit host.
+	return uint64(n*(1+k)) + (zz >> uint(k))
+}
+
 // wastedBits returns the number of low-order zero bits common to every sample.
 // Returns 0 when all samples are zero (that case is encoded as a constant subframe).
 func wastedBits(s []int32) int {

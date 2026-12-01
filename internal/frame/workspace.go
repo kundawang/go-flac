@@ -77,12 +77,16 @@ type Workspace struct {
 	// is used directly, so neither buffer is touched.
 	shifted32 []int32
 	shifted64 []int64
-	// Apodization-window cache. Only two distinct block lengths ever occur in a
-	// stream (the full block and the shorter final block), so two slots suffice.
-	// The window is deterministic, so caching it is byte-identical to recomputing
-	// it each frame.
-	apodN   [2]int
-	apodWin [2][]float64
+	// Apodization-window cache. In fixed mode only two distinct block lengths ever
+	// occur (the full block and the shorter final block). In adaptive mode the
+	// encoder alternates between the two candidate lengths (and may end on a short
+	// tail), and a pooled workspace keeps this cache across Reset, so it is a small
+	// fixed number of slots with round-robin replacement rather than an unbounded
+	// map: memory stays bounded no matter how many distinct tail lengths a pooled
+	// encoder sees. A miss just recomputes the window, which is deterministic.
+	apodN    [apodSlots]int
+	apodWin  [apodSlots][]float64
+	apodNext int
 	// Per-candidate carried residuals + chosen plan. Slots 0..3 map to the four
 	// stereo candidates (0=L, 1=R, 2=M, 3=S); the independent and wide-independent
 	// paths use slot 0. Each slot owns distinct backing arrays so planning all four
@@ -124,13 +128,16 @@ func NewWorkspace(maxBlock, channels, maxOrder int) *Workspace {
 }
 
 // window returns the apodization window of length n, building and caching it the
-// first time each distinct n is seen. Only the full block and the shorter final
-// block ever occur in a stream, so two slots suffice. The window is deterministic,
-// so caching is byte-identical to recomputing it each frame. Returns nil when LPC
-// is disabled (apodizationWindow returns nil); callers already guard window != nil.
+// first time each distinct n is seen. Fixed mode sees only the full block and the
+// shorter final block; adaptive mode sees 1024, 4096 and any short tail. The cache
+// has apodSlots round-robin slots, so it stays bounded even across pooled Reset
+// reuse where every clip may end on a different tail length. A miss recomputes the
+// deterministic window, so a hit and a miss produce byte-identical results. Returns
+// nil when LPC is disabled (apodizationWindow returns nil); callers already guard
+// window != nil.
 func (ws *Workspace) window(p Params, n int) []float64 {
-	for i := range 2 {
-		if ws.apodN[i] == n && ws.apodWin[i] != nil {
+	for i := range apodSlots {
+		if ws.apodWin[i] != nil && ws.apodN[i] == n {
 			return ws.apodWin[i]
 		}
 	}
@@ -138,14 +145,17 @@ func (ws *Workspace) window(p Params, n int) []float64 {
 	if w == nil {
 		return nil
 	}
-	slot := 0
-	if ws.apodWin[0] != nil && ws.apodN[0] != n {
-		slot = 1
-	}
+	slot := ws.apodNext
+	ws.apodNext = (ws.apodNext + 1) % apodSlots
 	ws.apodN[slot] = n
 	ws.apodWin[slot] = w
 	return w
 }
+
+// apodSlots is the number of cached apodization windows. Four covers fixed mode's
+// two lengths and adaptive mode's 1024/4096 pair plus a short final tail in flight;
+// an eviction only costs a recomputation, never correctness.
+const apodSlots = 4
 
 // ensureCostRes grows ws.costRes to hold at least n int32 cost-eval residuals and
 // returns the n-length prefix. Like candScratch.ensureRes, it is defensive against

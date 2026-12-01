@@ -30,4 +30,11 @@ type Params struct {
 	MaxLPCOrder       int         // 0 = fixed only (levels 0-2); max LPC order to consider
 	LPCPrecision      int         // quantized coefficient precision in bits; 0 when MaxLPCOrder == 0
 	Apodization       Apodization // analysis window; zero value is Tukey(0.5)
+
+	// VariableBlockSize selects the FLAC variable-blocksize frame header: the
+	// blocking-strategy bit is set and the coded number EncodeFrame receives is the
+	// absolute sample index of the frame's first sample rather than a frame number.
+	// It must not change within a stream; the encoder sets it for adaptive framing.
+	// The zero value keeps the fixed-blocksize header, so default output is unchanged.
+	VariableBlockSize bool
 }

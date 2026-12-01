@@ -1,5 +1,42 @@
 package pcm
 
+// BlockSizeMode selects how the encoder chooses the frame (block) length.
+//
+// A FLAC frame is an independent prediction window, so a frame length tuned to
+// the local signal can compress better than one fixed length for a whole
+// recording: long blocks amortize the per-frame header and let a predictor fit a
+// long stationary stretch, while short blocks keep a transient or a silence/sound
+// boundary from polluting a window of otherwise very different samples. This
+// matters in, for example, a recording that alternates long silences with short
+// sound effects, where one fixed 4096-sample frame inevitably straddles both.
+type BlockSizeMode int
+
+const (
+	// BlockSizeFixed always uses 4096 samples per frame. It is the zero value, so
+	// the default configuration emits the same fixed-blocksize stream as before
+	// adaptive framing existed, byte for byte.
+	BlockSizeFixed BlockSizeMode = iota
+
+	// BlockSizeAdaptive chooses, for each frame, whichever of the two supported
+	// legal lengths (1024 and 4096 samples) encodes the next span most cheaply,
+	// based on the actual input content. Because the chosen length changes from
+	// frame to frame the stream is a FLAC variable-blocksize stream: every frame
+	// header carries its own block size and the absolute first-sample number, and
+	// STREAMINFO records the 1024..4096 range. Decoding is fully sample-lossless
+	// and every frame is independently decodable, exactly as for a fixed stream.
+	// The final frame is whatever remains (at least 1 sample), so a tail shorter
+	// than 1024 samples is emitted as a short last block rather than padded.
+	BlockSizeAdaptive
+)
+
+// MinAdaptiveBlockSize and MaxAdaptiveBlockSize are the two frame lengths
+// BlockSizeAdaptive chooses between. Both are direct FLAC block-size codes (1024
+// and 4096), so the choice is signalled without an explicit block-size field.
+const (
+	MinAdaptiveBlockSize = 1024
+	MaxAdaptiveBlockSize = 4096
+)
+
 // Config controls encoder output.
 type Config struct {
 	SampleRate int // samples per second, e.g. 44100
@@ -14,6 +51,13 @@ type Config struct {
 	// deeper residual-partition search, so they compress progressively better.
 	// Out-of-range values are clamped to 0-8.
 	CompressionLevel int
+
+	// BlockSizeMode selects fixed (the default, 4096 samples per frame) or adaptive
+	// (1024/4096 chosen per frame from the content) framing. See BlockSizeMode.
+	// Changing only this field from its zero value is what enables the
+	// variable-blocksize stream; leaving it zero keeps all existing output
+	// byte-identical.
+	BlockSizeMode BlockSizeMode
 
 	// SeekTableInterval, when > 0, makes the encoder emit a SEEKTABLE with one seek
 	// point roughly every SeekTableInterval inter-channel samples (plus a point at

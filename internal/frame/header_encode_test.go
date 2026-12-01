@@ -8,6 +8,56 @@ import (
 	"github.com/tphakala/go-flac/internal/bitio"
 )
 
+// TestWriteFrameHeaderExVariable checks that writeFrameHeaderEx(true) sets the
+// blocking-strategy bit and that the coded number round-trips as a variable
+// sample number, for both the short 1024 and long 4096 block-size codes and a
+// multi-byte sample number. It also confirms the fixed path (variable=false)
+// leaves the bit clear, so the two strategies are distinguishable on the wire.
+func TestWriteFrameHeaderExVariable(t *testing.T) {
+	si := flac.StreamInfo{SampleRate: 44100, Channels: 2, BitDepth: 16}
+	cases := []struct {
+		bs     int
+		sample uint64
+	}{
+		{1024, 0},
+		{1024, 1024},
+		{4096, 6144},
+		{1024, 1 << 20}, // multi-byte sample number
+		{4096, 1 << 28}, // larger, still within 36 bits
+	}
+	for _, tc := range cases {
+		bw := bitio.NewWriter()
+		writeFrameHeaderEx(bw, tc.bs, 1, si.SampleRate, si.BitDepth, tc.sample, true)
+		bw.AlignByte()
+		var hdr header
+		br := bitio.NewReader(bytes.NewReader(bw.Bytes()))
+		if err := readHeader(br, si, &hdr); err != nil {
+			t.Fatalf("bs=%d sample=%d: readHeader: %v", tc.bs, tc.sample, err)
+		}
+		if !hdr.variableBlockSize {
+			t.Errorf("bs=%d sample=%d: variableBlockSize=false, want true", tc.bs, tc.sample)
+		}
+		if hdr.blockSize != tc.bs || hdr.number != tc.sample {
+			t.Errorf("bs=%d sample=%d: decoded bs=%d number=%d", tc.bs, tc.sample, hdr.blockSize, hdr.number)
+		}
+	}
+
+	// Fixed path must clear the bit and keep the number a frame index.
+	bw := bitio.NewWriter()
+	writeFrameHeaderEx(bw, 4096, 1, si.SampleRate, si.BitDepth, 7, false)
+	bw.AlignByte()
+	var hdr header
+	if err := readHeader(bitio.NewReader(bytes.NewReader(bw.Bytes())), si, &hdr); err != nil {
+		t.Fatalf("fixed readHeader: %v", err)
+	}
+	if hdr.variableBlockSize {
+		t.Error("fixed header set variableBlockSize, want false")
+	}
+	if hdr.number != 7 {
+		t.Errorf("fixed header number = %d, want 7", hdr.number)
+	}
+}
+
 func TestWriteFrameHeaderRoundTrip(t *testing.T) {
 	si := flac.StreamInfo{SampleRate: 44100, Channels: 2, BitDepth: 16}
 	cases := []struct {

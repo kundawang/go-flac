@@ -45,6 +45,14 @@ path (encoder and decoder), and the int32 output for <= 24 bps is byte-identical
 to before the wide-depth work. The encoder is allocation-light: a per-encoder
 reusable scratch buffer keeps steady-state per-block heap allocations near zero.
 
+The encoder emits a fixed-blocksize stream by default (4096 samples per frame).
+Set `Config.BlockSizeMode = pcm.BlockSizeAdaptive` to choose 1024 or 4096 samples
+per frame from the input content, which compresses recordings that mix long
+silences with short transients better than one fixed frame length. Adaptive output
+is a FLAC variable-blocksize stream (per-frame block size and absolute sample
+number in each header, STREAMINFO range 1024..4096) that stays sample-lossless and
+per-frame decodable; the zero-value mode keeps the historical output byte for byte.
+
 `SeekToSample` is sample-accurate and requires an io.Seeker; it returns
 `ErrSeekUnsupported` when the source is not seekable and `ErrInvalidSeek` on a
 negative sample index. Mid-stream resync from a non-fLaC start position remains

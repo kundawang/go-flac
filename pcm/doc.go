@@ -33,6 +33,29 @@
 // reserved block in place). Config.SeekTableMaxPoints caps the number of
 // reserved points (default 4096 when unset and an interval is given).
 //
+// # Adaptive block size
+//
+// By default the encoder emits a fixed-blocksize stream: every frame holds 4096
+// samples. Setting Config.BlockSizeMode to pcm.BlockSizeAdaptive makes the encoder
+// choose 1024 or 4096 samples for each frame from the input content, which helps
+// on a recording that mixes long silences with short transients (a fixed frame
+// would straddle a silence/sound boundary). Adaptive output is a FLAC
+// variable-blocksize stream: each frame header carries its own block size and the
+// absolute first-sample number, and STREAMINFO records the 1024..4096 range.
+// Decoding remains sample-lossless and every frame stays independently decodable,
+// and a short final tail is emitted as one short last frame rather than padded:
+//
+//	enc, err := pcm.NewEncoder(f, pcm.Config{
+//	    SampleRate:    44100,
+//	    Channels:      2,
+//	    BitDepth:      16,
+//	    BlockSizeMode: pcm.BlockSizeAdaptive,
+//	})
+//
+// The zero-value BlockSizeFixed keeps the historical fixed 4096-sample output
+// byte for byte. Frame numbering, STREAMINFO totals/MD5, and the optional SEEKTABLE
+// are all correct in both modes.
+//
 // # Reuse and one-shot encoding
 //
 // Encoder.Reset rebinds an existing encoder to a new sink and Config, reusing its

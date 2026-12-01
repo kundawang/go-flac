@@ -17,10 +17,24 @@ import (
 // Rates or depths with no dedicated code fall back to 0. It is the inverse of
 // readHeaderBody.
 func writeFrameHeader(bw *bitio.Writer, blockSize, chCode, sampleRate, bitDepth int, frameNum uint64) {
+	writeFrameHeaderEx(bw, blockSize, chCode, sampleRate, bitDepth, frameNum, false)
+}
+
+// writeFrameHeaderEx is writeFrameHeader generalized to both blocking strategies:
+// variable == false writes a fixed-blocksize header where number is the frame's
+// index, and variable == true writes a variable-blocksize header where number is
+// the absolute inter-channel sample index of the frame's first sample (FLAC
+// section 9.1.5). The blocking-strategy bit must stay constant over a stream. It
+// is the inverse of readHeaderBody.
+func writeFrameHeaderEx(bw *bitio.Writer, blockSize, chCode, sampleRate, bitDepth int, number uint64, variable bool) {
 	start := len(bw.Bytes())
 	bw.WriteBits(syncCode, 14)
 	bw.WriteBits(0, 1) // reserved
-	bw.WriteBits(0, 1) // blocking strategy: fixed
+	if variable {
+		bw.WriteBits(1, 1) // blocking strategy: variable block size
+	} else {
+		bw.WriteBits(0, 1) // blocking strategy: fixed block size
+	}
 	bsCode, bsExtN, bsExtV := blockSizeCode(blockSize)
 	srCode, srExtN, srExtV := sampleRateCode(sampleRate)
 	bw.WriteBits(uint64(bsCode), 4)
@@ -28,7 +42,7 @@ func writeFrameHeader(bw *bitio.Writer, blockSize, chCode, sampleRate, bitDepth 
 	bw.WriteBits(uint64(chCode), 4)
 	bw.WriteBits(uint64(bitDepthCode(bitDepth)), 3)
 	bw.WriteBits(0, 1) // reserved
-	writeUTF8(bw, frameNum)
+	writeUTF8(bw, number)
 	// Explicit blocksize/sample-rate values, when present, follow the coded number,
 	// blocksize first then sample rate, matching the decoder's read order in
 	// decodeBlockSize then decodeSampleRate.
